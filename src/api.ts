@@ -1,0 +1,360 @@
+// Standalone-edition persistence: the same async API the UI used against
+// the Muse Space server actions, backed by localStorage instead, so the
+// game runs from any static host (GitHub Pages) or a local file with no
+// server. Records, stage unlocks, custom stages, volume / BGM volume /
+// mute and the graphics mode all live under one storage key.
+//
+// Validation mirrors the server actions (name length, map width, cell
+// kinds, time/kill ranges, locked stages refuse clear records), and
+// stored data is sanitized on load so a hand-edited or corrupted entry
+// can never break the game. If localStorage itself is unavailable
+// (private browsing, quota), state is kept in memory for the session.
+
+import type { CellKind, Theme } from "./stages";
+
+export type StageId = "stage1" | "stage2" | "stage3" | "stage4";
+const STAGE_IDS: StageId[] = ["stage1", "stage2", "stage3", "stage4"];
+
+export interface StageRecord {
+  bestTimeMs: number | null;
+  bestKills: number;
+  clearCount: number;
+}
+
+export interface GameState {
+  // Legacy stage-1 fields (mirror of stages.stage1).
+  bestTimeMs: number | null;
+  bestKills: number;
+  clearCount: number;
+  volume: number;
+  bgmVolume: number;
+  muted: boolean;
+  graphicsMode: "sprite" | "canvas";
+  stages: Record<StageId, StageRecord>;
+  /** Highest unlocked preset stage number (1-4). */
+  unlockedStage: number;
+}
+
+export interface CustomStageRow {
+  id: number;
+  name: string;
+  theme: Theme;
+  widthTiles: number;
+  cells: Record<string, CellKind>;
+  bestTimeMs: number | null;
+  bestKills: number;
+  clearCount: number;
+  updatedAt: number;
+}
+
+interface CustomInput {
+  name: string;
+  theme: Theme;
+  widthTiles: number;
+  cells: Record<string, CellKind>;
+}
+
+interface StoredData {
+  volume: number;
+  bgmVolume: number;
+  muted: boolean;
+  graphicsMode: "sprite" | "canvas";
+  stages: Record<StageId, StageRecord>;
+  customStages: CustomStageRow[];
+  nextCustomId: number;
+}
+
+const STORAGE_KEY = "sengoku-action-web-state-v1";
+
+const CELL_KINDS: readonly string[] = [
+  "ground", "stone", "roof", "wall", "crate", "barrel", "platform", "bridge",
+  "spikes", "water", "fence", "bamboo", "pine", "sakura", "torch", "flag",
+  "ashigaru", "spear", "bow", "gun", "ninja", "start", "goal",
+  "andon", "kakejiku", "yoroi",
+];
+const THEMES: readonly string[] = ["town", "bamboo", "castle"];
+const CELL_KEY_RE = /^\d{1,3},\d{1,2}$/;
+
+function emptyRecord(): StageRecord {
+  return { bestTimeMs: null, bestKills: 0, clearCount: 0 };
+}
+
+function defaultData(): StoredData {
+  return {
+    volume: 0.7,
+    bgmVolume: 0.5,
+    muted: false,
+    graphicsMode: "canvas",
+    stages: {
+      stage1: emptyRecord(), stage2: emptyRecord(),
+      stage3: emptyRecord(), stage4: emptyRecord(),
+    },
+    customStages: [],
+    nextCustomId: 1,
+  };
+}
+
+function clamp01(v: unknown, fallback: number): number {
+  return typeof v === "number" && Number.isFinite(v)
+    ? Math.min(1, Math.max(0, v))
+    : fallback;
+}
+
+function nonNegInt(v: unknown, fallback = 0): number {
+  return typeof v === "number" && Number.isFinite(v)
+    ? Math.max(0, Math.trunc(v))
+    : fallback;
+}
+
+function sanitizeRecord(raw: unknown): StageRecord {
+  if (typeof raw !== "object" || raw === null) return emptyRecord();
+  const r = raw as Record<string, unknown>;
+  return {
+    bestTimeMs:
+      typeof r.bestTimeMs === "number" && Number.isFinite(r.bestTimeMs) && r.bestTimeMs > 0
+        ? Math.trunc(r.bestTimeMs)
+        : null,
+    bestKills: nonNegInt(r.bestKills),
+    clearCount: nonNegInt(r.clearCount),
+  };
+}
+
+function sanitizeCells(raw: unknown): Record<string, CellKind> {
+  const out: Record<string, CellKind> = {};
+  if (typeof raw !== "object" || raw === null) return out;
+  for (const [key, kind] of Object.entries(raw as Record<string, unknown>)) {
+    if (Object.keys(out).length >= 6000) break;
+    if (CELL_KEY_RE.test(key) && typeof kind === "string" && CELL_KINDS.includes(kind)) {
+      out[key] = kind as CellKind;
+    }
+  }
+  return out;
+}
+
+function sanitizeCustomStage(raw: unknown): CustomStageRow | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const r = raw as Record<string, unknown>;
+  const id = nonNegInt(r.id);
+  const name = typeof r.name === "string" ? r.name.trim().slice(0, 40) : "";
+  if (id <= 0 || !name) return null;
+  const rec = sanitizeRecord(r);
+  return {
+    id,
+    name,
+    theme: (typeof r.theme === "string" && THEMES.includes(r.theme)
+      ? r.theme
+      : "town") as Theme,
+    widthTiles: Math.min(140, Math.max(36, nonNegInt(r.widthTiles, 72))),
+    cells: sanitizeCells(r.cells),
+    bestTimeMs: rec.bestTimeMs,
+    bestKills: rec.bestKills,
+    clearCount: rec.clearCount,
+    updatedAt: nonNegInt(r.updatedAt),
+  };
+}
+
+function sanitize(raw: unknown): StoredData {
+  const data = defaultData();
+  if (typeof raw !== "object" || raw === null) return data;
+  const r = raw as Record<string, unknown>;
+  data.volume = clamp01(r.volume, data.volume);
+  data.bgmVolume = clamp01(r.bgmVolume, data.bgmVolume);
+  data.muted = r.muted === true;
+  data.graphicsMode = r.graphicsMode === "sprite" ? "sprite" : "canvas";
+  if (typeof r.stages === "object" && r.stages !== null) {
+    const stages = r.stages as Record<string, unknown>;
+    for (const id of STAGE_IDS) data.stages[id] = sanitizeRecord(stages[id]);
+  }
+  if (Array.isArray(r.customStages)) {
+    const seen = new Set<number>();
+    for (const item of r.customStages) {
+      const row = sanitizeCustomStage(item);
+      if (row && !seen.has(row.id)) {
+        seen.add(row.id);
+        data.customStages.push(row);
+      }
+    }
+    data.customStages.sort((a, b) => a.id - b.id);
+  }
+  const maxId = data.customStages.reduce((m, s) => Math.max(m, s.id), 0);
+  data.nextCustomId = Math.max(maxId + 1, nonNegInt(r.nextCustomId, 1));
+  return data;
+}
+
+let cache: StoredData | null = null;
+
+function load(): StoredData {
+  if (cache) return cache;
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    cache = raw ? sanitize(JSON.parse(raw) as unknown) : defaultData();
+  } catch {
+    cache = defaultData();
+  }
+  return cache;
+}
+
+function persist() {
+  if (!cache) return;
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(cache));
+  } catch {
+    // Storage refused (private browsing / quota): keep the in-memory
+    // state so the session still works; it just won't survive a reload.
+  }
+}
+
+/** Highest unlocked stage number (1-4) from clear counts. */
+function unlockedFrom(stages: Record<StageId, StageRecord>): number {
+  if (stages.stage3.clearCount > 0) return 4;
+  if (stages.stage2.clearCount > 0) return 3;
+  if (stages.stage1.clearCount > 0) return 2;
+  return 1;
+}
+
+function toState(data: StoredData): GameState {
+  return {
+    bestTimeMs: data.stages.stage1.bestTimeMs,
+    bestKills: data.stages.stage1.bestKills,
+    clearCount: data.stages.stage1.clearCount,
+    volume: data.volume,
+    bgmVolume: data.bgmVolume,
+    muted: data.muted,
+    graphicsMode: data.graphicsMode,
+    stages: data.stages,
+    unlockedStage: unlockedFrom(data.stages),
+  };
+}
+
+function checkClearArgs(timeMs: number, kills: number) {
+  if (!Number.isInteger(timeMs) || timeMs <= 0 || timeMs > 3600_000) {
+    throw new Error("タイムの記録が不正です");
+  }
+  if (!Number.isInteger(kills) || kills < 0 || kills > 999) {
+    throw new Error("撃破数の記録が不正です");
+  }
+}
+
+function applyClear(rec: StageRecord, timeMs: number, kills: number): boolean {
+  const isBestTime = rec.bestTimeMs === null || timeMs < rec.bestTimeMs;
+  if (isBestTime) rec.bestTimeMs = timeMs;
+  rec.bestKills = Math.max(rec.bestKills, kills);
+  rec.clearCount += 1;
+  return isBestTime;
+}
+
+function checkCustomInput(input: CustomInput): CustomInput {
+  const name = input.name.trim();
+  if (!name) throw new Error("ステージ名を入力してください");
+  if (name.length > 40) throw new Error("ステージ名は40文字以内にしてください");
+  if (!THEMES.includes(input.theme)) throw new Error("背景テーマが不正です");
+  if (!Number.isInteger(input.widthTiles)
+    || input.widthTiles < 36 || input.widthTiles > 140) {
+    throw new Error("マップ幅が不正です");
+  }
+  if (Object.keys(input.cells).length > 6000) {
+    throw new Error("配置できるマスの上限を超えています");
+  }
+  return { ...input, name, cells: sanitizeCells(input.cells) };
+}
+
+export const api = {
+  async getState(_args: Record<string, never>): Promise<GameState> {
+    return toState(load());
+  },
+
+  async saveClear(args: {
+    stageId: StageId; timeMs: number; kills: number;
+  }): Promise<GameState & { isBestTime: boolean }> {
+    checkClearArgs(args.timeMs, args.kills);
+    const data = load();
+    const stageNum = STAGE_IDS.indexOf(args.stageId) + 1;
+    if (stageNum < 1 || stageNum > unlockedFrom(data.stages)) {
+      throw new Error("このステージはまだ開放されていません");
+    }
+    const isBestTime = applyClear(data.stages[args.stageId], args.timeMs, args.kills);
+    persist();
+    return { ...toState(data), isBestTime };
+  },
+
+  async saveGraphicsMode(args: {
+    graphicsMode: "sprite" | "canvas";
+  }): Promise<GameState> {
+    const data = load();
+    data.graphicsMode = args.graphicsMode;
+    persist();
+    return toState(data);
+  },
+
+  async saveSettings(args: {
+    volume: number; bgmVolume?: number; muted: boolean;
+  }): Promise<GameState> {
+    const data = load();
+    data.volume = clamp01(args.volume, data.volume);
+    if (args.bgmVolume !== undefined) {
+      data.bgmVolume = clamp01(args.bgmVolume, data.bgmVolume);
+    }
+    data.muted = args.muted;
+    persist();
+    return toState(data);
+  },
+
+  async listCustomStages(
+    _args: Record<string, never>,
+  ): Promise<{ stages: CustomStageRow[] }> {
+    return { stages: load().customStages };
+  },
+
+  async createCustomStage(input: CustomInput): Promise<{ stage: CustomStageRow }> {
+    const data = load();
+    const checked = checkCustomInput(input);
+    const stage: CustomStageRow = {
+      id: data.nextCustomId,
+      ...checked,
+      bestTimeMs: null,
+      bestKills: 0,
+      clearCount: 0,
+      updatedAt: Date.now(),
+    };
+    data.nextCustomId += 1;
+    data.customStages.push(stage);
+    persist();
+    return { stage };
+  },
+
+  async updateCustomStage(
+    args: { id: number } & CustomInput,
+  ): Promise<{ stage: CustomStageRow }> {
+    const data = load();
+    const checked = checkCustomInput(args);
+    const stage = data.customStages.find((s) => s.id === args.id);
+    if (!stage) throw new Error("対象のカスタムステージが見つかりません");
+    stage.name = checked.name;
+    stage.theme = checked.theme;
+    stage.widthTiles = checked.widthTiles;
+    stage.cells = checked.cells;
+    stage.updatedAt = Date.now();
+    persist();
+    return { stage };
+  },
+
+  async deleteCustomStage(args: { id: number }): Promise<{ ok: boolean }> {
+    const data = load();
+    data.customStages = data.customStages.filter((s) => s.id !== args.id);
+    persist();
+    return { ok: true };
+  },
+
+  async saveCustomClear(args: {
+    id: number; timeMs: number; kills: number;
+  }): Promise<{ stage: CustomStageRow; isBestTime: boolean }> {
+    checkClearArgs(args.timeMs, args.kills);
+    const data = load();
+    const stage = data.customStages.find((s) => s.id === args.id);
+    if (!stage) throw new Error("対象のカスタムステージが見つかりません");
+    const isBestTime = applyClear(stage, args.timeMs, args.kills);
+    stage.updatedAt = Date.now();
+    persist();
+    return { stage, isBestTime };
+  },
+};
