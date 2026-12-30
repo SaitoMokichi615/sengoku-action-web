@@ -1,21 +1,119 @@
 // Web Audio synthesized SFX (no audio assets). Master gain follows the
 // saved volume/mute settings.
+//
+// Leaving and returning (2026-12-30, "音声が再生されなくなる／遅れて
+// 再生される"): when the app/WebView is backgrounded, the OS suspends
+// the AudioContext — on iOS it can sit in the non-standard
+// "interrupted" state instead of "suspended". The old unlock() only
+// resumed "suspended", and only from specific buttons, so after a
+// return the context could stay frozen: sounds scheduled into it use
+// its frozen currentTime and then all fire late, in a burst, whenever
+// it finally resumes. Now:
+//  - The context is a module-level singleton shared by every Sfx
+//    instance, so remounting the app (navigating away and back inside
+//    the shell) reuses the already-unlocked context instead of
+//    creating a new one each time (browsers cap live AudioContexts,
+//    and a fresh one starts suspended and may never be allowed to
+//    resume outside a gesture).
+//  - unlock() resumes from any non-"running" state, and App calls it
+//    on every pointer/key gesture plus handleReturn() on
+//    visibilitychange-visible / pageshow / focus.
+//  - Sounds requested while the context has been non-running for a
+//    while are dropped (after a resume attempt) instead of being
+//    queued into the frozen timeline to play seconds late. A sound
+//    requested in the same gesture that just asked for resume still
+//    schedules, so it plays as soon as the resume lands.
+let sharedCtx: AudioContext | null = null;
+let sharedMaster: GainNode | null = null;
+/** The Sfx instance currently driving the shared context, so the
+ *  statechange listener applies the current volume/mute settings
+ *  after a remount instead of the first instance's stale ones. */
+let activeSfx: Sfx | null = null;
+
 export class Sfx {
   private ctx: AudioContext | null = null;
   private master: GainNode | null = null;
   volume = 0.7;
   muted = false;
+  /** When the context was first seen non-running (performance.now). */
+  private nonRunningSince: number | null = null;
+  private lastResumeAttempt = 0;
 
   unlock() {
-    if (!this.ctx) {
+    if (!sharedCtx || sharedCtx.state === "closed") {
       const AC = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!AC) return;
-      this.ctx = new AC();
-      this.master = this.ctx.createGain();
-      this.master.connect(this.ctx.destination);
+      sharedCtx = new AC();
+      sharedMaster = sharedCtx.createGain();
+      sharedMaster.connect(sharedCtx.destination);
+      sharedCtx.addEventListener("statechange", () => {
+        const active = activeSfx;
+        if (!active) return;
+        if (sharedCtx?.state === "running") {
+          active.nonRunningSince = null;
+          active.applyGain();
+        } else if (active.nonRunningSince === null) {
+          active.nonRunningSince = performance.now();
+        }
+      });
     }
-    if (this.ctx.state === "suspended") void this.ctx.resume();
+    activeSfx = this;
+    this.ctx = sharedCtx;
+    this.master = sharedMaster;
+    this.resume();
     this.applyGain();
+  }
+
+  /** Resume from suspended / interrupted (throttled; safe to spam). */
+  private resume() {
+    if (!this.ctx || this.ctx.state === "running" || this.ctx.state === "closed") return;
+    const now = performance.now();
+    if (now - this.lastResumeAttempt < 250) return;
+    this.lastResumeAttempt = now;
+    if (this.nonRunningSince === null) this.nonRunningSince = now;
+    void this.ctx.resume().catch(() => {
+      // Refused (no gesture yet): the next gesture's unlock() retries.
+    });
+  }
+
+  /**
+   * The page came back to the foreground (visibilitychange / pageshow
+   * / focus). Resume an existing context; never create one here —
+   * creation outside a gesture would just start suspended, and the
+   * next tap's unlock() handles that case inside the gesture.
+   */
+  handleReturn() {
+    if (!this.ctx) {
+      if (sharedCtx && sharedCtx.state !== "closed") {
+        this.ctx = sharedCtx;
+        this.master = sharedMaster;
+      } else return;
+    }
+    activeSfx = this;
+    // Sounds in the first moment after returning may schedule (they
+    // play as soon as the resume lands); only a context still frozen
+    // well after the return drops them. See ready().
+    this.nonRunningSince = performance.now();
+    this.resume();
+    this.applyGain();
+  }
+
+  /**
+   * May a sound be scheduled now? Running: yes. Just asked to resume
+   * (same gesture): yes, it sounds when the resume lands moments
+   * later. Frozen for over a second: no — scheduling into a frozen
+   * currentTime is what made effects play seconds late after
+   * returning to the game; drop the stale sound and retry resume.
+   */
+  private ready(): boolean {
+    if (!this.ctx || !this.master) return false;
+    if (this.ctx.state === "running") {
+      this.nonRunningSince = null;
+      return true;
+    }
+    if (this.nonRunningSince === null) this.nonRunningSince = performance.now();
+    this.resume();
+    return performance.now() - this.nonRunningSince < 1000;
   }
 
   applyGain() {
@@ -36,7 +134,7 @@ export class Sfx {
   }
 
   private tone(freqA: number, freqB: number, dur: number, type: OscillatorType, gain: number, delay = 0) {
-    if (!this.ctx || !this.master) return;
+    if (!this.ready() || !this.ctx || !this.master) return;
     const t0 = this.ctx.currentTime + delay;
     const osc = this.ctx.createOscillator();
     const g = this.ctx.createGain();
@@ -51,7 +149,7 @@ export class Sfx {
   }
 
   slash(stage: number) {
-    if (!this.ctx || !this.master) return;
+    if (!this.ready() || !this.ctx || !this.master) return;
     const src = this.noise(0.18);
     if (!src) return;
     const t0 = this.ctx.currentTime;
@@ -69,7 +167,7 @@ export class Sfx {
 
   hit(finisher: boolean) {
     this.tone(finisher ? 220 : 300, 70, 0.16, "triangle", 0.7);
-    if (!this.ctx || !this.master) return;
+    if (!this.ready() || !this.ctx || !this.master) return;
     const src = this.noise(0.08);
     if (!src) return;
     const g = this.ctx.createGain();
@@ -87,7 +185,7 @@ export class Sfx {
     this.tone(800, 1200, 0.12, "square", 0.08, 0.05);
   }
   private noiseBurst(dur: number, filterType: BiquadFilterType, freqA: number, freqB: number, gain: number, delay = 0, q = 0.9) {
-    if (!this.ctx || !this.master) return;
+    if (!this.ready() || !this.ctx || !this.master) return;
     const src = this.noise(dur);
     if (!src) return;
     const t0 = this.ctx.currentTime + delay;
@@ -217,6 +315,56 @@ export class Sfx {
     this.noiseBurst(0.9, "lowpass", 700, 220, 0.4);
     this.tone(82, 55, 0.9, "sawtooth", 0.22);
     [523, 659, 784].forEach((f, i) => this.tone(f, f, 0.3, "triangle", 0.22, 0.35 + i * 0.14));
+  }
+
+  // Wooden crate smashed open: splintering crack + hollow thock + debris.
+  crateBreak() {
+    this.noiseBurst(0.22, "bandpass", 2400, 500, 0.65, 0, 1.1);
+    this.tone(190, 70, 0.2, "triangle", 0.55);
+    this.noiseBurst(0.16, "highpass", 3200, 1400, 0.3, 0.03);
+    this.tone(520, 300, 0.07, "square", 0.08, 0.05);
+  }
+  // Healing item pops out of a crate / off a defeated enemy.
+  itemPop() {
+    this.tone(540, 940, 0.14, "sine", 0.22);
+    this.tone(1080, 1440, 0.1, "triangle", 0.1, 0.05);
+  }
+  // Eating a dango / onigiri: soft munch + rising recovery chime.
+  heal(big: boolean) {
+    this.noiseBurst(0.09, "lowpass", 900, 300, 0.25);
+    const notes = big ? [587, 740, 880, 1175] : [659, 880, 1046];
+    notes.forEach((f, i) => this.tone(f, f, 0.24, "triangle", 0.26, 0.06 + i * 0.09));
+  }
+
+  // Koban pickup: bright coin clink.
+  coin() {
+    this.tone(1568, 1568, 0.09, "square", 0.12);
+    this.tone(2093, 2093, 0.16, "square", 0.1, 0.06);
+  }
+  // Weapon power-up fanfare when a koban threshold is crossed.
+  powerUp() {
+    [659, 880, 1109, 1319].forEach((f, i) => this.tone(f, f, 0.22, "triangle", 0.3, i * 0.09));
+    this.noiseBurst(0.3, "highpass", 3000, 6000, 0.12, 0.05);
+  }
+  // Trap crate fuse lit: hiss + rising crackle.
+  fuse() {
+    this.noiseBurst(0.85, "highpass", 4200, 6500, 0.2, 0, 1.4);
+    this.tone(880, 1760, 0.5, "sawtooth", 0.045, 0.1);
+  }
+  // Falling spike creaking loose / dropping.
+  spikeDrop() {
+    this.tone(1200, 300, 0.34, "sawtooth", 0.07);
+    this.noiseBurst(0.3, "bandpass", 2400, 700, 0.16, 0.02, 2);
+  }
+  // Falling spike embedding in the floor.
+  spikeStick() {
+    this.tone(180, 60, 0.16, "triangle", 0.5);
+    this.noiseBurst(0.12, "bandpass", 1600, 400, 0.3);
+  }
+  // Pop-up stakes thrusting out: metallic shink.
+  spikePop() {
+    this.noiseBurst(0.13, "highpass", 2800, 5200, 0.2);
+    this.tone(1900, 1200, 0.1, "square", 0.07);
   }
 
   clear() {

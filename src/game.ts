@@ -2,30 +2,36 @@
 // Fixed-timestep physics, tile/AABB collision, katana 3-stage combo,
 // ashigaru AI. Enemy kinds and weapons are registries so future additions
 // (spear/gun/bomb, ninja, boss...) slot in without restructuring.
-import { HERO_SPRITES, SPRITES, type SpriteRect } from "./sprites";
-// Standalone edition: sprite atlases are plain files under
-// assets/media/ next to index.html (not bundled). If atlas.png has not
-// been uploaded yet, sprite mode falls back to the Canvas drawing so
-// the game is fully playable either way.
-const atlasUrl = "assets/media/atlas.png";
-const heroAtlasUrl = "assets/media/hero-atlas.png";
+import { PIXEL_SPRITES, type PixelRect } from "./sprites";
+// Standalone edition: the pixel atlas is a plain file under
+// assets/media/ next to index.html (not bundled). Sprite mode is
+// shelved (always Canvas版）, so it is not loaded in normal play; if
+// sprite mode is ever re-enabled and the file is missing, drawing
+// falls back to the canvas art.
+const pixelAtlasUrl = "assets/media/pixel-atlas.png";
 import {
   drawBarrelCanvas, drawBossCanvas, drawCanvasBackground, drawCastle,
   drawCrateCanvas, drawDecorCanvas, drawDynPlatformCanvas, drawEnemyCanvas,
-  drawGoalGateCanvas, drawGroundCanvas, drawHanzoCanvas, drawKiteNinjaCanvas,
+  drawDropSpikeCanvas, drawGoalGateCanvas, drawGroundCanvas, drawHanzoCanvas,
+  drawItemCanvas, drawPopSpikeCanvas, drawTrapCrateOverlay,
+  drawKiteNinjaCanvas,
   drawPlatformCanvas, drawPlayerCanvas, drawRoofCanvas, drawSpikesCanvas,
   drawTatamiCanvas, drawWallCanvas, drawWaterCanvas, drawWoodFloorCanvas,
 } from "./canvasArt";
 import {
-  GROUND_Y, TILE, VIEW_H, VIEW_W, presetStage,
-  type DynPlatformDef, type EnemyKind, type Solid, type StageDef,
+  GROUND_Y, TILE, VIEW_H, VIEW_W, presetStage, slopeGradient, slopeSurfaceY,
+  type DropSpikeDef, type DynPlatformDef, type EnemyKind, type ItemKind,
+  type PopSpikeDef, type Solid, type StageDef,
 } from "./stages";
 
 export { VIEW_H, VIEW_W };
 export type { EnemyKind, StageDef };
 
 // Graphics modes share all logic; only the drawing layer differs.
-// A future generated-asset mode can slot in as a third value here.
+// "sprite" （素材版） draws the generated pixel-art atlas (hero, enemies,
+// bosses, terrain and props); elements with no pixel equivalent (falling /
+// moving floors, flames, interior decor, the castle backdrop...) fall back
+// to the canvas drawing in both modes.
 export type GraphicsMode = "sprite" | "canvas";
 import type { Sfx } from "./audio";
 
@@ -52,6 +58,11 @@ export interface HudState {
   /** 0..1 readiness per weapon (gun reload / bomb cooldown; others 1).
    *  Cooldowns tick even while another weapon is equipped. */
   cooldownReady: Record<WeaponKind, number>;
+  /** Koban （小判） wallet carried across stages, and its power level. */
+  koban: number;
+  powerLevel: number;
+  /** Koban needed for the next power level, or null at max level. */
+  powerNext: number | null;
   boss: { name: string; hp: number; maxHp: number } | null;
   /** Gate goal (karakuri): true while the gate is still barred shut. */
   gateLocked: boolean;
@@ -92,6 +103,103 @@ export const WEAPONS: Record<WeaponKind, { name: string; combo: WeaponStage[] }>
     combo: [{ dur: 0.45, hitAt: 0.2, range: 118, dmg: 5, knock: 520, lunge: 0 }],
   },
 };
+/**
+ * Koban weapon power: collecting 小判 raises every weapon at once.
+ * Lv1 at 8, Lv2 at 18, Lv3 at 30 (max). The wallet is carried across
+ * stages and app restarts (saved like the stage-unlock state), so a
+ * stage starts at the level the carried koban grant. Taking damage
+ * never reduces it; game over halves it (floor: 7 -> 3), which can
+ * drop the level back down. (Old rule, removed 2026-12-30: a hit
+ * scattered 3 koban — with 3 or fewer held that zeroed the count, and
+ * reset() zeroed it again at every stage start.)
+ * - 刀: combo grows 3 -> 4 -> 5 -> 6 stages
+ * - 槍: reach +22px per level (thrust 152->218, sweep 132->198)
+ * - 鉄砲: Lv1 reload 1.6s->1.15s, Lv2 3-pellet scatter, Lv3 reload
+ *   0.8s + 5-pellet scatter
+ * - 爆弾: throws 1 -> 2 -> 3 -> 4 bombs in a fan
+ */
+export const POWER_THRESHOLDS = [8, 18, 30] as const;
+export const POWER_MAX_LEVEL = POWER_THRESHOLDS.length;
+export function powerLevelFor(koban: number): number {
+  let lv = 0;
+  for (const t of POWER_THRESHOLDS) if (koban >= t) lv++;
+  return lv;
+}
+const KATANA_EXTRA: WeaponStage[] = [
+  { dur: 0.3, hitAt: 0.08, range: 104, dmg: 2, knock: 360, lunge: 110 },
+  { dur: 0.38, hitAt: 0.11, range: 112, dmg: 3, knock: 520, lunge: 150 },
+  { dur: 0.42, hitAt: 0.12, range: 124, dmg: 3, knock: 640, lunge: 190 },
+];
+/** Combo stages for a weapon at a koban power level. */
+export function weaponCombo(weapon: WeaponKind, level: number): WeaponStage[] {
+  const base = WEAPONS[weapon].combo;
+  if (weapon === "katana") return base.concat(KATANA_EXTRA.slice(0, level));
+  if (weapon === "spear")
+    return base.map((st) => ({ ...st, range: st.range + level * 22 }));
+  return base;
+}
+/** Matchlock reload seconds at a power level. */
+export function gunReloadFor(level: number): number {
+  return [1.6, 1.15, 1.15, 0.8][Math.min(level, 3)] ?? 1.6;
+}
+/** Scatter pellets (angle rad, damage) at a power level. */
+export function gunPelletsFor(level: number): { angle: number; dmg: number }[] {
+  if (level >= 3)
+    return [
+      { angle: -0.13, dmg: 1 }, { angle: -0.065, dmg: 2 }, { angle: 0, dmg: 4 },
+      { angle: 0.065, dmg: 2 }, { angle: 0.13, dmg: 1 },
+    ];
+  if (level >= 2)
+    return [{ angle: -0.075, dmg: 2 }, { angle: 0, dmg: 4 }, { angle: 0.075, dmg: 2 }];
+  return [{ angle: 0, dmg: 4 }];
+}
+/** Bombs thrown at once at a power level. */
+export function bombCountFor(level: number): number {
+  return 1 + Math.min(level, 3);
+}
+
+/** Healing items: だんご restores 1 HP, おにぎり restores 2 HP. */
+export const HEAL_ITEMS: Record<"dango" | "onigiri", { label: string; heal: number }> = {
+  dango: { label: "だんご", heal: 1 },
+  onigiri: { label: "おにぎり", heal: 2 },
+};
+/** Drop chances when a crate is smashed (first break only): 75% total. */
+export const CRATE_DROP = { dango: 0.35, onigiri: 0.12, koban: 0.28 } as const;
+/** Drop chances when an enemy is defeated: 41% total. */
+export const ENEMY_DROP = { dango: 0.14, onigiri: 0.05, koban: 0.22 } as const;
+
+/** Trap crate: fuse seconds after a weapon hit, blast radius, and the
+ *  shorter fuse a neighbouring blast gives it (chain explosion). The
+ *  blast hurts the player (1 HP), enemies and bosses (5), smashes
+ *  normal crates and lights other trap crates. */
+export const TRAP_FUSE_SEC = 0.9;
+export const TRAP_CHAIN_FUSE_SEC = 0.25;
+export const TRAP_RADIUS = 112;
+export const TRAP_DAMAGE = 5;
+/** Falling spike: telegraph shake, then it drops; 1 HP on contact
+ *  while falling. After embedding it is winched back up on its chain
+ *  (no contact damage while rising) and the cycle repeats — it never
+ *  vanishes and reappears. */
+export const DROP_SPIKE_SHAKE_SEC = 0.38;
+/** Seconds the spike stays embedded in the floor before winching up. */
+export const DROP_SPIKE_STUCK_SEC = 0.55;
+/** Winch speed (px/s) pulling the spike back to its hanging spot. */
+export const DROP_SPIKE_RAISE_SPEED = 165;
+/** Chain length limit: over a pit the spike stops this far below its
+ *  hanging spot and winches back instead of falling forever. */
+export const DROP_SPIKE_MAX_DROP = 470;
+/** Pop-up stakes cycle: hidden 0.9s, warning peek 0.3s, thrust+hold
+ *  0.85s, retract 0.35s (2.4s total); 1 HP while extended. */
+export const POP_SPIKE_PERIOD = 2.4;
+/** Smashed crates (and detonated trap crates) never respawn during a
+ *  run — they only come back when the stage restarts (reset()). The
+ *  preset layouts keep every crate on an optional high road: the ground
+ *  route always reaches the goal, and every platform / roof a crate
+ *  stack leads to (<=150px up) is also reachable with a plain jump
+ *  (apex ~173px), so breaking a staircase cannot soft-lock a stage. */
+/** Seconds a dropped (not placed) item stays before despawning. */
+export const ITEM_DESPAWN_SEC = 14;
+
 export const GUN_RELOAD = 1.6;
 export const BOMB_COOLDOWN = 2.2;
 export const BOMB_RADIUS = 118;
@@ -174,6 +282,8 @@ interface Enemy {
   animT: number;
   struck: boolean;
   grounded: boolean;
+  /** Gradient of the slope underfoot (0 on flat / airborne). */
+  slopeGrad: number;
   /** Seconds until the next ranged attack may start. */
   cooldown: number;
   leapCd: number;
@@ -202,6 +312,8 @@ interface PProjectile {
   kind: "bullet" | "bomb";
   x: number; y: number; vx: number; vy: number;
   life: number; fuse: number; dir: 1 | -1;
+  /** Damage on hit (scatter pellets deal less than the centre ball). */
+  dmg: number;
 }
 
 type BossState =
@@ -217,6 +329,7 @@ interface Boss {
   w: number; h: number;
   hp: number; maxHp: number;
   dir: 1 | -1;
+  slopeGrad: number;
   state: BossState;
   t: number;
   flash: number;
@@ -260,6 +373,9 @@ interface FlamePatch {
   /** Set when the fire landed on a falling/moving platform: the patch
    *  rides it, and dies with it if the platform drops away. */
   plat: DynPlatform | null;
+  /** Set when ignited on a slope: the patch stays within the slope
+   *  footprint and its tongues follow the surface line. */
+  slopeSolid: Solid | null;
   t: number; life: number;
 }
 
@@ -281,16 +397,75 @@ interface Particle {
 }
 interface FloatText { x: number; y: number; text: string; color: string; life: number }
 
-const ANIM: Record<string, { frames: string[]; fps: number }> = {
-  idle: { frames: ["idle0", "idle1", "idle2", "idle3", "idle4"], fps: 5 },
-  walk: { frames: ["walk0", "walk1", "walk2", "walk3", "walk4"], fps: 9 },
-  run: { frames: ["run0", "run1", "run2", "run3", "run4"], fps: 13 },
-  skid: { frames: ["skid0", "skid1", "skid2", "skid3", "skid4"], fps: 14 },
-  jump: { frames: ["jump0", "jump1", "jump2", "jump3", "jump4"], fps: 10 },
-  fall: { frames: ["fall0", "fall1", "fall2", "fall3"], fps: 8 },
-  turn: { frames: ["turn0", "turn1", "turn2", "turn3", "turn4"], fps: 16 },
-  hurt: { frames: ["hurt0", "hurt1", "hurt2"], fps: 10 },
-  down: { frames: ["hurt2", "hurt3", "hurt4"], fps: 6 },
+/** An item in play （だんご / おにぎり / 小判）. Placed items never despawn;
+ *  dropped ones (crate / enemy) pop out, settle, and fade after a while. */
+interface FieldItem {
+  kind: ItemKind;
+  x: number; y: number; vx: number; vy: number;
+  w: number; h: number;
+  t: number;
+  placed: boolean;
+  grounded: boolean;
+  slopeGrad: number;
+}
+
+/**
+ * Runtime state of one wooden crate solid. Crates break with any weapon
+ * (katana / spear / gun / bomb). A crate left unsupported (the one under
+ * it was smashed) falls until it lands. A smashed crate (or a detonated
+ * trap crate, or one that fell into a hole) stays gone for the rest of
+ * the run; reset() restores every crate to its home spot on retry /
+ * stage start. Only the first break can drop a healing item.
+ */
+interface CrateState {
+  solid: Solid;
+  homeX: number; homeY: number;
+  state: "intact" | "falling" | "broken";
+  vy: number;
+  looted: boolean;
+  /** Trap crate （罠木箱）: explodes instead of dropping an item. */
+  trap: boolean;
+  /** Fuse seconds remaining once lit; -1 while unlit. */
+  fuse: number;
+  fuseTotal: number;
+}
+
+/** Runtime falling spike （落下とげ）: hanging -> shaking -> falling ->
+ *  stuck (embedded) -> raising (winched up on its chain) -> hanging. */
+interface DropSpike {
+  def: DropSpikeDef;
+  x: number; y: number; vy: number;
+  state: "hanging" | "shaking" | "falling" | "stuck" | "raising";
+  t: number;
+  struck: boolean;
+}
+
+/** Runtime pop-up stakes （出現棘）; ext01 is the extension 0..1. */
+interface PopSpike {
+  def: PopSpikeDef;
+  t: number;
+  ext01: number;
+  warning: boolean;
+}
+
+// Pixel-art （素材版） draw scales: display px per atlas px, chosen so each
+// character's body matches its collision box (hero ~92px tall on a 76px
+// box, ashigaru ~84px, daimyo ~130px). One scale per character keeps the
+// body the same size across poses whose frames differ (slash arcs, spear
+// thrusts, the spearman's banner).
+const PIXEL_SCALE = {
+  hero: 0.517, ashigaru: 0.535, spear: 0.535, bow: 0.52, gun: 0.525,
+  ninja: 0.533, kite: 0.48, hanzo: 0.575, daimyo: 0.506,
+} as const;
+
+// Decor names with a pixel-art frame; everything else (yagura, interior
+// furniture, bonfire, rotating gears) keeps the canvas drawing.
+const PIXEL_DECOR: Record<string, string> = {
+  fence: "fence", flag: "nobori0", nobori: "nobori0", pine: "pine",
+  sakura: "sakura", torch: "torch0", lantern: "lantern", gate: "gate",
+  chest: "chest", bamboo: "bamboo", andon: "andon",
+  kakejiku: "kakejiku", yoroi: "yoroi", byobu: "byobu",
+  shokudai: "shokudai", gear: "gear",
 };
 
 export class Game {
@@ -299,14 +474,15 @@ export class Game {
   graphicsMode: GraphicsMode = "canvas";
   onHud: ((h: HudState) => void) | null = null;
   onClear: ((timeMs: number, kills: number) => void) | null = null;
-  onGameOver: ((kills: number) => void) | null = null;
+  /** Game over, with the koban wallet before / after the halving. */
+  onGameOver: ((kills: number, kobanBefore: number, kobanAfter: number) => void) | null = null;
+  /** Wallet changed by play (pickup / game-over halving): persist it. */
+  onKobanChange: ((koban: number) => void) | null = null;
 
   private ctx: CanvasRenderingContext2D;
-  private atlas = new Image();
-  private atlasReady = false;
-  // Sprite-mode player frames from the new hero motion sheet.
-  private heroAtlas = new Image();
-  private heroReady = false;
+  // 素材版 pixel-art atlas (hero / enemies / bosses / terrain / props).
+  private pixelAtlas = new Image();
+  private pixelReady = false;
   private tintCache = new Map<string, HTMLCanvasElement>();
   private raf = 0;
   private lastTs = 0;
@@ -341,6 +517,7 @@ export class Game {
     weapon: "katana" as WeaponKind, gunCd: 0, bombCd: 0,
     invincible: 0, hurtT: 0, skidT: 0, turnT: 0, landT: 0,
     dead: false, deadT: 0, lastGroundX: 120, lastGroundY: GROUND_Y - 76,
+    slopeGrad: 0,
   };
   private enemies: Enemy[] = [];
   private projectiles: Projectile[] = [];
@@ -349,6 +526,27 @@ export class Game {
   private rainZones: RainZone[] = [];
   private gateSolids: Solid[] = [];
   private dynPlatforms: DynPlatform[] = [];
+  private crates: CrateState[] = [];
+  private crateBySolid = new Map<Solid, CrateState>();
+  /** Home spot of every crate solid ever seen, recorded the first time
+   *  a stage loads (before anything can move it). Preset stage
+   *  definitions are shared singletons, so without this a crate that
+   *  fell / was smashed in an earlier visit — with no respawn to put
+   *  it back — would keep its fallen position as its "home" on the
+   *  next visit. Custom-stage solids are rebuilt per load, so their
+   *  first-seen position is their home by construction. */
+  private crateHomes = new WeakMap<Solid, { x: number; y: number }>();
+  private brokenCrates = 0;
+  private items: FieldItem[] = [];
+  /** Koban wallet: survives reset() / stage changes; seeded from the
+   *  saved state via setKoban() and persisted via onKobanChange. */
+  private koban = 0;
+  /** Editor test play neither earns nor loses koban. */
+  private kobanEarning = true;
+  private kobanLossApplied = false;
+  private gameOverKoban = { before: 0, after: 0 };
+  private dropSpikes: DropSpike[] = [];
+  private popSpikes: PopSpike[] = [];
   private flames: FlamePatch[] = [];
   private chain: ChainSickle | null = null;
   /** Gate goal opening animation 0 (barred) .. 1 (fully open). */
@@ -365,10 +563,12 @@ export class Game {
     const ctx = canvas.getContext("2d");
     if (!ctx) throw new Error("canvas 2d unavailable");
     this.ctx = ctx;
-    this.atlas.src = atlasUrl;
-    this.atlas.onload = () => { this.atlasReady = true; };
-    this.heroAtlas.src = heroAtlasUrl;
-    this.heroAtlas.onload = () => { this.heroReady = true; };
+    // The pixel atlas (~1.2MB) is only loaded if sprite mode is ever
+    // selected (setGraphicsMode): Canvas版 is the shipped mode, and
+    // downloading + decoding the atlas at boot competed with the title
+    // illustration and the BGM stream for bandwidth, delaying the
+    // first audible BGM on slow connections.
+    this.pixelAtlas.onload = () => { this.pixelReady = true; };
     this.reset();
   }
 
@@ -446,6 +646,45 @@ export class Game {
         oneWay: true, style: "wood" as const,
       },
     }));
+    // Crates: restore every crate solid to its home spot and rebuild
+    // runtime state intact — this is the only way a smashed crate
+    // comes back (stage start / retry). Preset stage definitions are
+    // shared singletons and a previous run may have left a crate
+    // fallen into a hole or smashed, so homes come from crateHomes
+    // (recorded on first sight), not from the solid's current spot.
+    this.crates = this.level.solids
+      .filter((sol) => sol.kind === "crate" || sol.kind === "trapCrate")
+      .map((sol) => {
+        let home = this.crateHomes.get(sol);
+        if (!home) {
+          home = { x: sol.x, y: sol.y };
+          this.crateHomes.set(sol, home);
+        }
+        sol.x = home.x;
+        sol.y = home.y;
+        return {
+          solid: sol, homeX: home.x, homeY: home.y,
+          state: "intact" as const, vy: 0, looted: false,
+          trap: sol.kind === "trapCrate", fuse: -1, fuseTotal: TRAP_FUSE_SEC,
+        };
+      });
+    this.crateBySolid = new Map(this.crates.map((c) => [c.solid, c]));
+    this.brokenCrates = 0;
+    this.items = (this.level.items ?? []).map((spawn) => ({
+      kind: spawn.kind,
+      x: spawn.x - 16, y: spawn.y - 32, vx: 0, vy: 0,
+      w: 32, h: 32, t: 0, placed: true, grounded: false, slopeGrad: 0,
+    }));
+    // The koban wallet is NOT reset: it carries across stages, retries
+    // and returns to stage select, like the stage-unlock state.
+    this.kobanLossApplied = false;
+    this.dropSpikes = (this.level.dropSpikes ?? []).map((def) => ({
+      def, x: def.x, y: def.y, vy: 0,
+      state: "hanging" as const, t: 0.4, struck: false,
+    }));
+    this.popSpikes = (this.level.popSpikes ?? []).map((def) => ({
+      def, t: def.phase ?? 0, ext01: 0, warning: false,
+    }));
     this.bossTriggered = false;
     this.shake = 0;
     this.p.gunCd = 0;
@@ -456,7 +695,7 @@ export class Game {
       dir: 1, hp: this.p.maxHp,
       grounded: false, coyote: 0, anim: "idle", animT: 0, stride: 0,
       attackStage: -1, attackT: 0, invincible: 0, hurtT: 0, skidT: 0,
-      turnT: 0, landT: 0, dead: false, deadT: 0,
+      turnT: 0, landT: 0, dead: false, deadT: 0, slopeGrad: 0,
       lastGroundX: this.level.startX, lastGroundY: this.level.startBottom - 76,
     });
     this.enemies = this.level.spawns.map((s) => {
@@ -468,7 +707,7 @@ export class Game {
         x: s.x, y: kite ? s.top : s.top - spec.h, vx: 0, vy: 0,
         w: kite ? 36 : 32, h: spec.h, hp: spec.hp, maxHp: spec.hp,
         dir: -1 as const, homeX: s.x + (kite ? 18 : 16),
-        state: "patrol" as const, t: Math.random() * 2, flash: 0,
+        state: "patrol" as const, t: Math.random() * 2, flash: 0, slopeGrad: 0,
         animT: Math.random() * 2, struck: false, grounded: false,
         cooldown: 1.1 + Math.random() * 0.9, leapCd: 0, aimAngle: Math.PI,
         retreating: false, turnCd: 0,
@@ -482,7 +721,7 @@ export class Game {
       name: bs.name,
       x: bs.x, y: bs.top - (hanzo ? 92 : 116), vx: 0, vy: 0,
       w: hanzo ? 40 : 46, h: hanzo ? 92 : 116,
-      hp: hanzo ? 52 : 64, maxHp: hanzo ? 52 : 64, dir: -1,
+      hp: hanzo ? 52 : 64, maxHp: hanzo ? 52 : 64, dir: -1, slopeGrad: 0,
       state: "idle", t: 0, flash: 0, animT: 0, grounded: false,
       attackStep: 0, comboLeft: 0, struck: false, poise: 0,
       phase2: false, summonsDone: 0, pattern: 0, dashFromX: bs.x, introT: 0,
@@ -492,7 +731,11 @@ export class Game {
     this.emitHud();
   }
 
-  setGraphicsMode(mode: GraphicsMode) { this.graphicsMode = mode; }
+  setGraphicsMode(mode: GraphicsMode) {
+    this.graphicsMode = mode;
+    if (mode === "sprite" && !this.pixelAtlas.src)
+      this.pixelAtlas.src = pixelAtlasUrl;
+  }
 
   beginPlay() {
     this.reset();
@@ -502,6 +745,14 @@ export class Game {
 
   // --- input from keyboard / touch ---------------------------------------
   setMove(dir: number) { this.moveDir = dir; }
+  /** Drop held/buffered input (stage-BGM loading gate: inputs pressed
+   *  while waiting must not fire the moment the stage starts). */
+  clearInput() {
+    this.moveDir = 0;
+    this.jumpBuffer = 0;
+    this.attackBuffer = 0;
+    this.jumpHeld = false;
+  }
   pressJump() { this.jumpBuffer = 0.12; this.jumpHeld = true; }
   releaseJump() { this.jumpHeld = false; }
   pressAttack() { this.attackBuffer = 0.18; }
@@ -529,6 +780,26 @@ export class Game {
 
   get weapon(): WeaponKind { return this.p.weapon; }
 
+  /** Current koban wallet count. */
+  get kobanCount(): number { return this.koban; }
+
+  /** Seed the wallet from the saved state (does not fire onKobanChange). */
+  setKoban(n: number) {
+    this.koban = Math.max(0, Math.floor(n));
+    this.emitHud();
+  }
+
+  /** Editor test play: pickups and game over leave the wallet alone. */
+  setKobanEarning(earning: boolean) { this.kobanEarning = earning; }
+
+  /** Current koban weapon-power level (0-3). */
+  private get powerLevel(): number { return powerLevelFor(this.koban); }
+
+  /** Combo stages of the equipped weapon at the current power level. */
+  private combo(): WeaponStage[] {
+    return weaponCombo(this.p.weapon, this.powerLevel);
+  }
+
   private emitHud() {
     const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
     this.onHud?.({
@@ -537,10 +808,14 @@ export class Game {
       timeMs: this.timeMs,
       combo: this.p.attackStage >= 0 ? this.p.attackStage + 1 : 0,
       weapon: this.p.weapon,
+      koban: this.koban,
+      powerLevel: this.powerLevel,
+      powerNext: this.powerLevel < POWER_MAX_LEVEL
+        ? (POWER_THRESHOLDS[this.powerLevel] ?? null) : null,
       cooldownReady: {
         katana: 1,
         spear: 1,
-        gun: clamp01(1 - Math.max(0, this.p.gunCd) / GUN_RELOAD),
+        gun: clamp01(1 - Math.max(0, this.p.gunCd) / gunReloadFor(this.powerLevel)),
         bomb: clamp01(1 - Math.max(0, this.p.bombCd) / BOMB_COOLDOWN),
       },
       boss: this.boss && this.bossTriggered && this.boss.state !== "dead"
@@ -566,12 +841,70 @@ export class Game {
           kind: "stone", cap: false,
         }]
       : [];
-    if (!dyn.length && !gate.length && !this.gateSolids.length) return this.level.solids;
-    return this.level.solids.concat(this.gateSolids, dyn, gate);
+    // Smashed crates have no collision for the rest of the run.
+    const base = this.brokenCrates > 0
+      ? this.level.solids.filter((sol) => {
+          const c = this.crateBySolid.get(sol);
+          return !c || c.state === "intact" || c.state === "falling";
+        })
+      : this.level.solids;
+    if (!dyn.length && !gate.length && !this.gateSolids.length) return base;
+    return base.concat(this.gateSolids, dyn, gate);
   }
 
-  private collide(e: { x: number; y: number; w: number; h: number; vx: number; vy: number }, dt: number) {
+  /**
+   * Axis-separated AABB collision, extended for slopes （坂）.
+   * A slope solid's walkable surface is the line from
+   * (x, y + slope.left) to (x + w, y + slope.right); the body fills
+   * below it. Walking into the low end steps up onto the surface
+   * (sampled at the feet centre); walking down, a grounded entity
+   * snaps to the surface so it does not bounce airborne every step;
+   * the high end is a vertical face that blocks approach from that
+   * side below the top. Jumping up through a slope from underneath
+   * is allowed (like a one-way platform) so a jump into a hillside
+   * lands on it instead of sticking to its face; a floating slope
+   * still head-bumps from directly below. Sets e.slopeGrad to the
+   * gradient underfoot (gentle ±0.5 / 45° ±1 / steep ±2, 0 on flat
+   * or airborne), which the player / enemy movement code uses for
+   * uphill slowdown, downhill speedup and steep-slope sliding.
+   *
+   * Steep-slope pass-through fix (2026-12-30, stage 2 video): a short
+   * hop into a 63.4° slope used to sink through the body to the
+   * ground inside it and walk out the other side. Three causes:
+   * (1) the surface was sampled at a point biased toward the leading
+   * foot, where a steep surface sits ~24px higher than at the body
+   * centre, so the landing tolerance rejected feet that were only
+   * just below the centre surface — and standing on the slope sank
+   * the body centre ~24px into it; (2) the airborne landing
+   * tolerance ignored horizontal closing speed, although moving
+   * into a steep face raises the surface underfoot by up to
+   * |vx|*dt*2 per step on top of the fall; (3) once the feet were
+   * more than the tolerance below the surface, no later step ever
+   * landed on the slope again. Now the surface is sampled at the
+   * centre, the tolerance always includes the horizontal term, a
+   * falling / grounded entity embedded in the body (but not passing
+   * underneath a floating slope) is pushed back up onto the surface,
+   * a grounded entity deep inside the body cannot walk further into
+   * the rising side, and fast movement is substepped so no single
+   * step moves more than ~8px (fall 980px/s, boss dash 800px/s,
+   * knockback 640px/s).
+   */
+  private collide(
+    e: { x: number; y: number; w: number; h: number; vx: number; vy: number; slopeGrad: number },
+    dt: number, wasGrounded = false,
+  ) {
+    const travel = Math.max(Math.abs(e.vx), Math.abs(e.vy)) * dt;
+    const steps = Math.max(1, Math.min(4, Math.ceil(travel / 8)));
     let grounded = false;
+    for (let i = 0; i < steps; i++)
+      grounded = this.collideStep(e, dt / steps, wasGrounded || grounded);
+    return grounded;
+  }
+
+  private collideStep(
+    e: { x: number; y: number; w: number; h: number; vx: number; vy: number; slopeGrad: number },
+    dt: number, wasGrounded = false,
+  ) {
     // X axis. Only resolve as a side hit when the entity was actually
     // outside the solid on that side before this step. A pre-existing
     // overlap (e.g. feet sunk a few px into the floor while a moving
@@ -584,37 +917,138 @@ export class Game {
     e.x += e.vx * dt;
     for (const s of this.solids()) {
       if (s.oneWay) continue;
+      if (s.slope) {
+        // The high-end vertical face blocks, and only when the feet
+        // are well below the top (walking on the slope itself keeps
+        // the feet within a step of the surface).
+        const grad = slopeGradient(s);
+        const feet = e.y + e.h;
+        if (grad > 0 && e.vx < 0 && prevX >= s.x + s.w - 1 &&
+            e.x < s.x + s.w && feet > s.y + 18 && e.y < s.y + s.h) {
+          e.x = s.x + s.w; e.vx = 0;
+        } else if (grad < 0 && e.vx > 0 && prevX + e.w <= s.x + 1 &&
+            e.x + e.w > s.x && feet > s.y + 18 && e.y < s.y + s.h) {
+          e.x = s.x - e.w; e.vx = 0;
+        } else if (e.vx !== 0 &&
+            Math.sign(e.vx) === Math.sign(grad) &&
+            feet <= s.y + s.h + 2 &&
+            Math.min(e.x + e.w, s.x + s.w) - Math.max(e.x, s.x) > 3) {
+          // Inside the slope body (feet below the surface at the body
+          // centre, but not underneath a floating slope): never move
+          // further into the rising side. Grounded deep inside, that
+          // was the pass-through exit; airborne on a short hop into
+          // the face, it caps the visual sink at ~16px before the
+          // Y-pass push-up lands the entity on the surface. Walking /
+          // falling back out downhill and rising vertically through
+          // (jump from a pit onto the slope) stay available. On the
+          // surface itself feet == surf, so normal climbing and
+          // jumping off the slope are unaffected.
+          const cx = Math.max(s.x, Math.min(s.x + s.w, e.x + e.w / 2));
+          const limit = wasGrounded ? 48 : 16;
+          if (feet > slopeSurfaceY(s, cx) + limit) { e.x = prevX; e.vx = 0; }
+        }
+        continue;
+      }
       if (e.x < s.x + s.w && e.x + e.w > s.x && e.y < s.y + s.h && e.y + e.h > s.y) {
+        // Step-up assist: feet within a shallow step below the top
+        // enter the overlap and the Y pass lifts the entity onto the
+        // top instead of walling it off. Walking up a slope into the
+        // ledge it connects to needs a taller step: the ledge wall
+        // stops the body centre half a body-width before the slope
+        // top, where the centre-sampled surface is still
+        // |grad|*w/2 below the ledge (34px on a steep slope).
+        const stepUp = wasGrounded && e.slopeGrad !== 0 &&
+            Math.sign(e.vx) === Math.sign(e.slopeGrad)
+          ? Math.abs(e.slopeGrad) * e.w / 2 + 8 : 18;
+        if (e.y + e.h <= s.y + stepUp) continue;
         if (e.vx > 0 && prevX + e.w <= s.x + 1) { e.x = s.x - e.w; e.vx = 0; }
         else if (e.vx < 0 && prevX >= s.x + s.w - 1) { e.x = s.x + s.w; e.vx = 0; }
       }
     }
-    // Y axis
+    // Y axis: collect the highest landing surface crossed / rested on
+    // this step (flat tops, one-way platforms and slope surfaces can
+    // overlap near a slope foot, so picking the highest is what keeps
+    // the feet on the slope instead of the ground under it).
     const prevBottom = e.y + e.h;
     const prevTop = e.y;
     e.y += e.vy * dt;
+    const newBottom = e.y + e.h;
+    let landY = Infinity;
+    let landGrad = 0;
+    let headY: number | null = null;
+    // Feet sample point for slopes: the body centre. (A leading-foot
+    // bias put the sample ~24px up a steep surface from the centre,
+    // which both sank the standing body into the slope and made the
+    // landing tolerance reject a hop into the face.)
+    const sampleX = e.x + e.w / 2;
     for (const s of this.solids()) {
+      if (s.slope) {
+        const overlap = Math.min(e.x + e.w, s.x + s.w) - Math.max(e.x, s.x);
+        if (overlap <= 3) continue;
+        const sx = Math.max(s.x, Math.min(s.x + s.w, sampleX));
+        const surf = slopeSurfaceY(s, sx);
+        // Land / stand: falling or grounded, feet were at (or a step
+        // below, walking uphill) the surface and have reached it —
+        // or, when already grounded, within snap range above it
+        // (walking downhill faster than gravity pulls the feet down).
+        // The tolerance always includes the horizontal closing term:
+        // moving into a steep face raises the surface underfoot by
+        // |vx|*dt*|grad| in the same step, airborne or not.
+        const stepTol = 18 + Math.abs(e.vx * dt * slopeGradient(s));
+        if (e.vy >= 0 && prevBottom <= surf + stepTol &&
+            newBottom >= surf - (wasGrounded ? stepTol + 2 : 2)) {
+          if (surf < landY) { landY = surf; landGrad = slopeGradient(s); }
+        } else if (e.vy >= 0 && newBottom > surf &&
+            prevBottom <= s.y + s.h + 2 && newBottom - surf <= 72) {
+          // Embedded in the slope body: a short hop / knockback into
+          // the face, or a fall that crossed the surface between
+          // steps. Push back up onto the surface instead of sinking
+          // to the ground inside the slope. prevBottom above the
+          // body's bottom excludes passing underneath a floating
+          // slope; the 72px cap keeps a body that is mostly below
+          // the surface from teleporting up a tall face (the X pass
+          // stops it walking further in, and moving back downhill
+          // brings it within recovery range).
+          if (surf < landY) { landY = surf; landGrad = slopeGradient(s); }
+        } else if (e.vy < 0 && prevTop >= s.y + s.h - Math.max(10, -e.vy * dt + 2) &&
+            e.y < s.y + s.h && prevBottom > s.y + s.h) {
+          // Head bump on the underside of a floating slope.
+          headY = s.y + s.h;
+        }
+        continue;
+      }
       if (!(e.x < s.x + s.w && e.x + e.w > s.x && e.y < s.y + s.h && e.y + e.h > s.y)) continue;
       if (s.oneWay) {
-        if (e.vy >= 0 && prevBottom <= s.y + 8) {
-          e.y = s.y - e.h; e.vy = 0; grounded = true;
+        if (e.vy >= 0 && prevBottom <= s.y + 8 && s.y < landY) {
+          landY = s.y; landGrad = 0;
         }
         continue;
       }
       if (e.vy >= 0 && prevBottom <= s.y + Math.max(10, e.vy * dt + 2)) {
-        e.y = s.y - e.h; e.vy = 0; grounded = true;
+        if (s.y < landY) { landY = s.y; landGrad = 0; }
       } else if (e.vy < 0 && prevTop >= s.y + s.h - Math.max(10, -e.vy * dt + 2)) {
         // Genuine underside hit (head was below the solid last step).
         // Without the prevTop guard, jumping while embedded in a tall
         // floor segment would drop the entity to the segment's bottom.
-        e.y = s.y + s.h; e.vy = 0;
-      } else if (prevBottom <= s.y + 14) {
-        // Shallow embed in the top surface (platform carry / step-up):
-        // rest back on top instead of sinking or being ejected.
-        e.y = s.y - e.h;
-        if (e.vy > 0) e.vy = 0;
-        grounded = true;
+        headY = s.y + s.h;
+      } else if (prevBottom <= s.y + 14 ||
+          (wasGrounded && e.slopeGrad !== 0 && e.vy >= 0 &&
+            prevBottom <= s.y + Math.abs(e.slopeGrad) * e.w / 2 + 8)) {
+        // Shallow embed in the top surface (platform carry / step-up,
+        // including the taller slope-to-ledge step above): rest back
+        // on top instead of sinking or being ejected.
+        if (s.y < landY) { landY = s.y; landGrad = 0; }
       }
+    }
+    let grounded = false;
+    if (landY !== Infinity) {
+      e.y = landY - e.h;
+      if (e.vy > 0) e.vy = 0;
+      grounded = true;
+      e.slopeGrad = landGrad;
+    } else {
+      e.slopeGrad = 0;
+      if (headY !== null) { e.y = headY; e.vy = 0; }
     }
     e.x = Math.max(8, Math.min(this.level.worldW - e.w - 8, e.x));
     return grounded;
@@ -675,10 +1109,12 @@ export class Game {
       p.deadT += dt;
       p.vy = Math.min(950, p.vy + GRAVITY * dt);
       p.vx *= 0.9;
-      p.grounded = this.collide(p, dt);
+      p.grounded = this.collide(p, dt, p.grounded);
       if (p.deadT > 1.5 && this.phase === "playing") {
         this.phase = "gameover";
-        this.onGameOver?.(this.kills);
+        this.onGameOver?.(
+          this.kills, this.gameOverKoban.before, this.gameOverKoban.after,
+        );
       }
       this.updateFx(dt);
       return;
@@ -686,9 +1122,24 @@ export class Game {
 
     // Dynamic platforms move first and carry whoever stands on them.
     this.updatePlatforms(dt);
+    this.updateCrates(dt);
 
     const attacking = p.attackStage >= 0;
-    const maxSpeed = 345;
+    // Slope speed: uphill slower, downhill faster. Gentle (gradient
+    // 0.5, about 26.6 degrees) barely matters, 45 degrees is a clear
+    // climb, steep (gradient 2, about 63.4 degrees) is a slow scramble
+    // up and a fast slide down. All three are climbable on foot.
+    const slopeAbs = Math.abs(p.slopeGrad);
+    const uphill = p.grounded && slopeAbs > 0 &&
+      this.moveDir !== 0 && Math.sign(this.moveDir) === Math.sign(p.slopeGrad);
+    const downhill = p.grounded && slopeAbs > 0 &&
+      this.moveDir !== 0 && Math.sign(this.moveDir) !== Math.sign(p.slopeGrad);
+    const slopeFactor = uphill
+      ? (slopeAbs >= 1.5 ? 0.55 : slopeAbs >= 0.75 ? 0.8 : 0.92)
+      : downhill
+        ? (slopeAbs >= 1.5 ? 1.28 : slopeAbs >= 0.75 ? 1.16 : 1.08)
+        : 1;
+    const maxSpeed = 345 * slopeFactor;
     const accel = p.grounded ? 2600 : 1700;
 
     // Turning / skid detection
@@ -712,6 +1163,12 @@ export class Game {
     } else if (this.moveDir !== 0) {
       p.vx += this.moveDir * accel * dt;
       p.vx = Math.max(-maxSpeed, Math.min(maxSpeed, p.vx));
+    } else if (p.grounded && slopeAbs >= 1.5) {
+      // Standing still on a steep slope slides back down (gentle and
+      // 45-degree slopes can be stood on; attacking plants the feet
+      // even here, handled by the branch above).
+      p.vx += -Math.sign(p.slopeGrad) * 760 * dt;
+      p.vx = Math.max(-285, Math.min(285, p.vx));
     } else if (p.grounded) {
       const dec = 2400 * dt;
       p.vx = Math.abs(p.vx) <= dec ? 0 : p.vx - Math.sign(p.vx) * dec;
@@ -734,7 +1191,7 @@ export class Game {
 
     const wasGrounded = p.grounded;
     const fallSpeed = p.vy;
-    p.grounded = this.collide(p, dt);
+    p.grounded = this.collide(p, dt, p.grounded);
     if (p.grounded && !wasGrounded) {
       p.landT = 0.14;
       if (fallSpeed > 420) {
@@ -757,6 +1214,8 @@ export class Game {
     this.updateFlames(dt);
     this.updateProjectiles(dt);
     this.updatePProjectiles(dt);
+    this.updateItems(dt);
+    this.updateTraps(dt);
     this.updateRain(dt);
     this.updateFx(dt);
 
@@ -765,12 +1224,15 @@ export class Game {
     this.camX += (target - this.camX) * Math.min(1, dt * 7);
     this.camX = Math.max(0, Math.min(Math.max(0, this.level.worldW - VIEW_W), this.camX));
 
-    // Goal
+    // Goal: every stage ends at the same glowing gate doorway. The
+    // karakuri gate stays barred until all enemies fall; everywhere else
+    // the doorway glows from the start and stepping into it clears.
     if (this.level.goalKind === "gate") {
       this.updateGateGoal(dt);
-    } else if (p.x + p.w >= this.level.goalX && this.phase === "playing" &&
+    } else if (!p.dead && this.phase === "playing" &&
         (!this.boss || this.boss.state === "dead") &&
-        p.y + p.h > this.level.goalY - 150 && p.y < this.level.goalY + 24) {
+        p.x + p.w > this.level.goalX - 45 && p.x < this.level.goalX + 45 &&
+        p.y + p.h > this.level.goalY - 186 && p.y < this.level.goalY + 24) {
       this.phase = "clear";
       this.sfx.clear();
       this.burst(p.x + p.w / 2, p.y, "#d4a017", 40, 320);
@@ -887,7 +1349,7 @@ export class Game {
       // Wall guard: horizontal carry must not shove the rider into a
       // static solid they were outside of; leave them at the wall face
       // (the platform slides on without them) instead of embedding.
-      if (d.dx !== 0 && this.level.solids.some((sol) => !sol.oneWay &&
+      if (d.dx !== 0 && this.solids().some((sol) => !sol.oneWay &&
           e.x < sol.x + sol.w && e.x + e.w > sol.x &&
           e.y < sol.y + sol.h && e.y + e.h > sol.y &&
           !(oldX < sol.x + sol.w && oldX + e.w > sol.x &&
@@ -900,7 +1362,7 @@ export class Game {
         e.y += d.dy;
         // Crush guard: if carrying up would embed the rider in a solid
         // ceiling, leave them behind (the one-way floor slides past).
-        if (d.dy < 0 && this.level.solids.some((sol) => !sol.oneWay &&
+        if (d.dy < 0 && this.solids().some((sol) => !sol.oneWay &&
             e.x < sol.x + sol.w && e.x + e.w > sol.x &&
             e.y < sol.y + sol.h && e.y + e.h > sol.y)) {
           e.y = oldY;
@@ -910,7 +1372,7 @@ export class Game {
         // can dip below floor level). Rest the rider on that floor and
         // let the platform continue down without them.
         if (d.dy > 0) {
-          for (const sol of this.level.solids) {
+          for (const sol of this.solids()) {
             if (sol.oneWay) continue;
             if (e.x < sol.x + sol.w && e.x + e.w > sol.x &&
                 oldBottom <= sol.y + 2 && e.y + e.h > sol.y) {
@@ -923,6 +1385,443 @@ export class Game {
     };
     if (pPlat) carry(p, pPlat);
     for (const [e, d] of ePlat) carry(e, d);
+  }
+
+  // --- wooden crates （武器で破壊・落下、復活なし） ------------------------------
+  /** Roll an item drop （だんご / おにぎり / 小判）; kind or null. */
+  private rollDrop(
+    rates: { dango: number; onigiri: number; koban: number },
+  ): ItemKind | null {
+    const r = Math.random();
+    if (r < rates.onigiri) return "onigiri";
+    if (r < rates.onigiri + rates.dango) return "dango";
+    if (r < rates.onigiri + rates.dango + rates.koban) return "koban";
+    return null;
+  }
+
+  private spawnItem(kind: ItemKind, cx: number, cy: number) {
+    this.items.push({
+      kind, x: cx - 16, y: cy - 16,
+      vx: (Math.random() - 0.5) * 130, vy: -300,
+      w: 32, h: 32, t: 0, placed: false, grounded: false, slopeGrad: 0,
+    });
+    this.sfx.itemPop();
+    this.burst(cx, cy, "#ffe9a8", 10, 170);
+  }
+
+  /** Smash a crate: splinters, sound, first-break item drop. Gone for
+   *  the rest of the run (reset() restores it). Trap crates never
+   *  smash — a hit lights their fuse instead. */
+  private breakCrate(c: CrateState) {
+    if (c.trap) { this.igniteTrap(c, TRAP_CHAIN_FUSE_SEC); return; }
+    if (c.state === "broken") return;
+    c.state = "broken";
+    c.vy = 0;
+    this.brokenCrates++;
+    const cx = c.solid.x + c.solid.w / 2;
+    const cy = c.solid.y + c.solid.h / 2;
+    this.sfx.crateBreak();
+    this.shake = Math.max(this.shake, 2.5);
+    for (const color of ["#c89a5e", "#a97a42", "#8a5f30", "#e3c491"])
+      this.burst(cx, cy, color, 9, 300);
+    if (!c.looted) {
+      c.looted = true;
+      const drop = this.rollDrop(CRATE_DROP);
+      if (drop) this.spawnItem(drop, cx, cy - 6);
+    }
+  }
+
+  /** Weapon hit on crates in a box: normal crates smash, trap crates
+   *  light their fuse. Returns true if anything was hit. */
+  private hitCratesInBox(x0: number, x1: number, y0: number, y1: number): boolean {
+    let hit = false;
+    for (const c of this.crates) {
+      if (c.state !== "intact" && c.state !== "falling") continue;
+      const s = c.solid;
+      if (s.x + s.w < x0 || s.x > x1 || s.y + s.h < y0 || s.y > y1) continue;
+      if (c.trap) this.igniteTrap(c);
+      else this.breakCrate(c);
+      hit = true;
+    }
+    return hit;
+  }
+
+  /** Light a trap crate's fuse (weapon hit, or a neighbouring blast
+   *  with the shorter chain fuse). Already-lit crates keep the
+   *  shorter of the two fuses. */
+  private igniteTrap(c: CrateState, fuse = TRAP_FUSE_SEC) {
+    if (!c.trap || c.state === "broken") return;
+    if (c.fuse >= 0 && c.fuse <= fuse) return;
+    const firstLight = c.fuse < 0;
+    c.fuse = fuse;
+    c.fuseTotal = Math.max(fuse, 0.01);
+    if (firstLight) {
+      this.sfx.fuse();
+      this.texts.push({
+        x: c.solid.x + c.solid.w / 2, y: c.solid.y - 14,
+        text: "罠木箱!", color: "#ff9d5c", life: 0,
+      });
+      this.burst(c.solid.x + c.solid.w / 2 + 16, c.solid.y - 5, "#ffd75e", 8, 160);
+    }
+  }
+
+  /**
+   * Trap crate detonation: radius TRAP_RADIUS. Hurts the player
+   * (1 HP, knockback away from the crate), enemies and the boss
+   * (TRAP_DAMAGE), smashes normal crates and chain-lights other trap
+   * crates with the short fuse. Gone for the rest of the run.
+   */
+  private explodeTrapCrate(c: CrateState) {
+    if (c.state === "broken") return;
+    const cx = c.solid.x + c.solid.w / 2;
+    const cy = c.solid.y + c.solid.h / 2;
+    c.state = "broken";
+    c.vy = 0;
+    c.fuse = -1;
+    this.brokenCrates++;
+    this.sfx.explosion();
+    this.shake = Math.max(this.shake, 8);
+    this.burst(cx, cy, "#f5a623", 34, 430);
+    this.burst(cx, cy, "#e67e22", 24, 310);
+    this.burst(cx, cy, "#c89a5e", 16, 360);
+    this.burst(cx, cy - 8, "rgba(90,84,78,0.9)", 16, 180);
+    this.texts.push({ x: cx, y: cy - 40, text: "罠爆発!", color: "#ff9d5c", life: 0 });
+    const p = this.p;
+    const pdx = p.x + p.w / 2 - cx;
+    const pdy = p.y + p.h / 2 - cy;
+    if (!p.dead && pdx * pdx + pdy * pdy <= TRAP_RADIUS * TRAP_RADIUS)
+      this.damagePlayer(cx, 1);
+    for (const e of this.enemies) {
+      if (e.state === "dead") continue;
+      const dx = e.x + e.w / 2 - cx;
+      const dy = e.y + e.h / 2 - cy;
+      if (dx * dx + dy * dy <= TRAP_RADIUS * TRAP_RADIUS)
+        this.damageEnemy(e, TRAP_DAMAGE, dx >= 0 ? 1 : -1, 520, -330, `罠爆発 ${TRAP_DAMAGE}`);
+    }
+    const b = this.boss;
+    if (b && b.state !== "dead" && b.state !== "idle") {
+      const dx = b.x + b.w / 2 - cx;
+      const dy = b.y + b.h / 2 - cy;
+      if (dx * dx + dy * dy <= (TRAP_RADIUS + 26) * (TRAP_RADIUS + 26))
+        this.damageBoss(TRAP_DAMAGE, dx >= 0 ? 1 : -1, `罠爆発 ${TRAP_DAMAGE}`);
+    }
+    for (const o of this.crates) {
+      if (o === c || (o.state !== "intact" && o.state !== "falling")) continue;
+      const os = o.solid;
+      const nearX = Math.max(os.x, Math.min(cx, os.x + os.w));
+      const nearY = Math.max(os.y, Math.min(cy, os.y + os.h));
+      const dx = nearX - cx;
+      const dy = nearY - cy;
+      if (dx * dx + dy * dy > TRAP_RADIUS * TRAP_RADIUS) continue;
+      if (o.trap) this.igniteTrap(o, TRAP_CHAIN_FUSE_SEC);
+      else this.breakCrate(o);
+    }
+  }
+
+  /**
+   * Highest support top under a crate within [fromBottom, toBottom]:
+   * static solids, intact crates, dynamic platforms, and the heads of
+   * the player / enemies / boss (a crate rests on a head rather than
+   * crushing whoever stands under it). Infinity when unsupported.
+   */
+  private crateSupportTop(c: CrateState, fromBottom: number, toBottom: number): number {
+    const s = c.solid;
+    let top = Infinity;
+    const consider = (x: number, w: number, y: number) => {
+      if (y < fromBottom - 2 || y > toBottom) return;
+      if (Math.min(s.x + s.w, x + w) - Math.max(s.x, x) <= 4) return;
+      top = Math.min(top, y);
+    };
+    for (const sol of this.solids()) {
+      if (sol === s) continue;
+      const other = this.crateBySolid.get(sol);
+      if (other && other.state === "falling") continue;
+      // A crate rests on a slope at the surface height under its
+      // centre (it does not slide; slopes are terrain, crates wedge).
+      if (sol.slope) {
+        const cx = Math.max(sol.x, Math.min(sol.x + sol.w, s.x + s.w / 2));
+        consider(sol.x, sol.w, slopeSurfaceY(sol, cx));
+      } else {
+        consider(sol.x, sol.w, sol.y);
+      }
+    }
+    const p = this.p;
+    if (!p.dead) consider(p.x, p.w, p.y);
+    for (const e of this.enemies)
+      if (e.state !== "dead" && e.kind !== "kite") consider(e.x, e.w, e.y);
+    if (this.boss && this.boss.state !== "dead" && this.boss.state !== "idle")
+      consider(this.boss.x, this.boss.w, this.boss.y);
+    return top;
+  }
+
+  private updateCrates(dt: number) {
+    for (const c of this.crates) {
+      const s = c.solid;
+      // Lit trap crate: fuse burns down wherever the crate is
+      // (standing, falling), sparks flying, then it detonates.
+      if (c.trap && c.fuse >= 0 && (c.state === "intact" || c.state === "falling")) {
+        c.fuse -= dt;
+        if (Math.random() < 0.75)
+          this.burst(s.x + s.w / 2 + 16, s.y - 5, "#ffd75e", 2, 130);
+        if (c.fuse <= 0) { this.explodeTrapCrate(c); continue; }
+      }
+      switch (c.state) {
+        case "intact": {
+          // Support smashed away (or a platform slid out): start falling.
+          const bottom = s.y + s.h;
+          if (this.crateSupportTop(c, bottom, bottom + 2) === Infinity) {
+            c.state = "falling";
+            c.vy = 0;
+          }
+          break;
+        }
+        case "falling": {
+          const prevBottom = s.y + s.h;
+          c.vy = Math.min(900, c.vy + GRAVITY * dt);
+          s.y += c.vy * dt;
+          const top = this.crateSupportTop(c, prevBottom, s.y + s.h);
+          if (top !== Infinity) {
+            s.y = top - s.h;
+            c.state = "intact";
+            c.vy = 0;
+            this.sfx.land();
+            this.burst(s.x + s.w / 2, top - 2, "#d8c9a3", 6, 110);
+          } else if (s.y > VIEW_H + 80) {
+            // Fell into a hole / moat: gone for the rest of the run.
+            c.state = "broken";
+            c.vy = 0;
+            c.fuse = -1;
+            this.brokenCrates++;
+          }
+          break;
+        }
+        case "broken":
+          // Smashed / detonated / lost in a hole: stays gone until
+          // the stage restarts (reset() restores it).
+          break;
+      }
+    }
+  }
+
+  // --- items （だんご / おにぎり / 小判） -----------------------------------
+  private updateItems(dt: number) {
+    const p = this.p;
+    for (const item of this.items) {
+      item.t += dt;
+      const prevVy = item.vy;
+      const prevBottom = item.y + item.h;
+      item.vy = Math.min(760, item.vy + 1400 * dt);
+      if (item.grounded && Math.abs(item.slopeGrad) >= 1.5) {
+        // Items rest on gentle / 45-degree slopes but roll / slide
+        // down a steep one.
+        item.vx += -Math.sign(item.slopeGrad) * 620 * dt;
+        item.vx = Math.max(-240, Math.min(240, item.vx));
+      } else if (item.grounded) item.vx *= Math.pow(0.001, dt);
+      item.grounded = this.collide(item, dt, item.grounded);
+      if (item.grounded && prevVy > 320) {
+        // Small bounce on landing, then settle.
+        item.vy = -prevVy * 0.32;
+        item.y -= 1;
+        item.grounded = false;
+      }
+      // Rest on spike tips instead of sinking into the bed.
+      for (const h of this.level.hazards) {
+        if (h.kind !== "spikes") continue;
+        if (item.x + item.w > h.x && item.x < h.x + h.w &&
+            prevBottom <= h.y + 8 && item.y + item.h > h.y && item.vy >= 0) {
+          item.y = h.y - item.h;
+          item.vy = 0;
+          item.grounded = true;
+        }
+      }
+      // Pickup: healing items are collected even at full HP (the heal
+      // simply clamps at maxHp), so touching one always consumes it.
+      // Dropped items need a beat to pop out before they can be taken.
+      if (!p.dead && this.phase === "playing" &&
+          (item.placed || item.t > 0.3) &&
+          item.x + item.w > p.x - 4 && item.x < p.x + p.w + 4 &&
+          item.y + item.h > p.y - 4 && item.y < p.y + p.h + 4) {
+        if (item.kind === "koban") {
+          const before = this.powerLevel;
+          if (this.kobanEarning) {
+            this.koban++;
+            this.onKobanChange?.(this.koban);
+          }
+          item.t = 9999; // consumed (filtered below)
+          this.sfx.coin();
+          this.burst(p.x + p.w / 2, p.y + 16, "#ffd75e", 10, 190);
+          this.texts.push({
+            x: p.x + p.w / 2, y: p.y - 22,
+            text: this.kobanEarning
+              ? `小判 ${this.koban}` : "小判（テストプレイは加算なし）",
+            color: "#ffd75e", life: 0,
+          });
+          if (this.powerLevel > before) {
+            this.sfx.powerUp();
+            this.shake = Math.max(this.shake, 3);
+            this.burst(p.x + p.w / 2, p.y + 30, "#ffe9a8", 26, 300);
+            this.texts.push({
+              x: p.x + p.w / 2, y: p.y - 48,
+              text: `武器強化 Lv${this.powerLevel}!`, color: "#ffe9a8", life: 0,
+            });
+          }
+          this.emitHud();
+          continue;
+        }
+        const spec = HEAL_ITEMS[item.kind];
+        const healed = Math.min(spec.heal, p.maxHp - p.hp);
+        p.hp += healed;
+        item.t = 9999; // consumed (filtered below)
+        this.sfx.heal(item.kind === "onigiri");
+        this.burst(p.x + p.w / 2, p.y + 18, "#8fe388", 14, 200);
+        this.burst(p.x + p.w / 2, p.y + 18, "#ffe9a8", 8, 150);
+        this.texts.push({
+          x: p.x + p.w / 2, y: p.y - 22,
+          text: healed > 0 ? `${spec.label} HP+${healed}` : `${spec.label} 回収`,
+          color: "#8fe388", life: 0,
+        });
+        this.emitHud();
+      }
+    }
+    this.items = this.items.filter((item) => {
+      if (item.t > 9000) return false;
+      if (!item.placed && item.t > ITEM_DESPAWN_SEC) return false;
+      if (item.y > VIEW_H + 70) return false;
+      // Fell in the moat: splash and gone.
+      for (const h of this.level.hazards) {
+        if (h.kind !== "water") continue;
+        const cx = item.x + item.w / 2;
+        if (cx > h.x && cx < h.x + h.w && item.y + item.h > h.y + 10) {
+          this.burst(cx, h.y + 4, "#7ec8f2", 10, 170);
+          return false;
+        }
+      }
+      return true;
+    });
+  }
+
+  // --- spike traps （落下とげ / 出現棘） ------------------------------------
+  /**
+   * Falling spikes hang until the player passes underneath, shake as a
+   * telegraph (shadow on the floor below), then drop: 1 HP on contact
+   * while falling. The spike embeds in the floor, then its chain
+   * winches it slowly back up to the hanging spot (no contact damage
+   * while rising, so the player can pass under it) and the cycle
+   * repeats — it never vanishes and reappears. Over a pit the chain
+   * stops it at DROP_SPIKE_MAX_DROP and winches it back the same way.
+   * Pop-up stakes cycle on a fixed period (hidden -> warning peek ->
+   * thrust -> hold -> retract) and deal 1 HP while extended. Both
+   * hurt only the player.
+   */
+  private updateTraps(dt: number) {
+    const p = this.p;
+    const pcx = p.x + p.w / 2;
+    for (const d of this.dropSpikes) {
+      switch (d.state) {
+        case "hanging": {
+          d.t = Math.max(0, d.t - dt); // re-hang grace
+          if (!p.dead && this.phase === "playing" && d.t <= 0 &&
+              Math.abs(pcx - d.x) < 36 &&
+              p.y > d.y + 46 && p.y - d.y < 360) {
+            d.state = "shaking";
+            d.t = DROP_SPIKE_SHAKE_SEC;
+            this.sfx.creak();
+          }
+          break;
+        }
+        case "shaking":
+          d.t -= dt;
+          if (d.t <= 0) {
+            d.state = "falling";
+            d.vy = 60;
+            d.struck = false;
+            this.sfx.spikeDrop();
+          }
+          break;
+        case "falling": {
+          const prevBottom = d.y + 61;
+          d.vy = Math.min(1050, d.vy + 2400 * dt);
+          d.y += d.vy * dt;
+          // Contact: the stake body (centre column) vs the player.
+          if (!d.struck && !p.dead &&
+              pcx > d.x - 26 && pcx < d.x + 26 &&
+              p.y + p.h > d.y + 14 && p.y < d.y + 61) {
+            d.struck = true;
+            this.damagePlayer(d.x, 1);
+          }
+          // Land on the highest solid top the tip crosses.
+          let top = Infinity;
+          for (const sol of this.solids()) {
+            if (d.x < sol.x - 4 || d.x > sol.x + sol.w + 4) continue;
+            const surf = sol.slope
+              ? slopeSurfaceY(sol, Math.max(sol.x, Math.min(sol.x + sol.w, d.x)))
+              : sol.y;
+            if (surf >= prevBottom - 2 && surf <= d.y + 61)
+              top = Math.min(top, surf);
+          }
+          if (top !== Infinity) {
+            d.y = top - 61;
+            d.state = "stuck";
+            d.t = DROP_SPIKE_STUCK_SEC;
+            this.sfx.spikeStick();
+            this.shake = Math.max(this.shake, 2.5);
+            this.burst(d.x, top - 2, "#d8c9a3", 8, 130);
+          } else if (d.y >= d.def.y + DROP_SPIKE_MAX_DROP) {
+            // No floor below (pit): the chain runs out and the winch
+            // pulls it straight back up.
+            d.y = d.def.y + DROP_SPIKE_MAX_DROP;
+            d.state = "raising";
+            d.vy = 0;
+            if (Math.abs(pcx - d.x) < 540) this.sfx.creak();
+          }
+          break;
+        }
+        case "stuck":
+          d.t -= dt;
+          if (d.t <= 0) {
+            d.state = "raising";
+            d.vy = 0;
+            if (Math.abs(pcx - d.x) < 540) this.sfx.creak();
+          }
+          break;
+        case "raising":
+          // Winched up on the chain; no contact damage while rising.
+          d.y -= DROP_SPIKE_RAISE_SPEED * dt;
+          if (d.y <= d.def.y) {
+            d.y = d.def.y;
+            d.vy = 0;
+            d.state = "hanging";
+            d.t = 0.45; // grace before it can drop again
+          }
+          break;
+      }
+    }
+    for (const s of this.popSpikes) {
+      const prev = s.t % POP_SPIKE_PERIOD;
+      s.t += dt;
+      const cycle = s.t % POP_SPIKE_PERIOD;
+      // hidden 0-0.9 / warning peek 0.9-1.2 / thrust 1.2-1.35 /
+      // hold 1.35-2.05 / retract 2.05-2.4
+      if (cycle < 0.9) s.ext01 = 0;
+      else if (cycle < 1.2) s.ext01 = ((cycle - 0.9) / 0.3) * 0.18;
+      else if (cycle < 1.35) s.ext01 = 0.18 + ((cycle - 1.2) / 0.15) * 0.82;
+      else if (cycle < 2.05) s.ext01 = 1;
+      else s.ext01 = Math.max(0, 1 - (cycle - 2.05) / 0.35);
+      s.warning = cycle >= 0.9 && cycle < 1.35;
+      if (prev < 1.2 && cycle >= 1.2 &&
+          Math.abs(pcx - (s.def.x + 24)) < 540) this.sfx.spikePop();
+      if (s.ext01 <= 0.55 || p.dead || this.phase !== "playing") continue;
+      const ext = s.ext01 * 40;
+      const { x, y, dir } = s.def;
+      let x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+      if (dir === "up") { x0 = x + 7; x1 = x + 41; y0 = y + 42 - ext; y1 = y + 44; }
+      else if (dir === "down") { x0 = x + 7; x1 = x + 41; y0 = y + 4; y1 = y + 6 + ext; }
+      else if (dir === "right") { x0 = x + 40; x1 = x + 42 + ext; y0 = y + 7; y1 = y + 41; }
+      else { x0 = x + 6 - ext; x1 = x + 8; y0 = y + 7; y1 = y + 41; }
+      if (p.x + p.w - 6 > x0 && p.x + 6 < x1 &&
+          p.y + p.h - 4 > y0 && p.y + 6 < y1)
+        this.damagePlayer(x + 24, 1);
+    }
   }
 
   // --- gate goal （全敵撃破で門が開く） -------------------------------------
@@ -977,10 +1876,13 @@ export class Game {
     // Dynamic platforms never join the span: fire on one stays on that
     // platform alone, and fire on static floor doesn't creep onto a
     // platform that may drop/move away and leave it burning over a pit.
-    let expanded = !plat;
+    const slopeSolid = hitSolid?.slope ? hitSolid : null;
+    if (slopeSolid) { left = slopeSolid.x; right = slopeSolid.x + slopeSolid.w; }
+    let expanded = !plat && !slopeSolid;
     while (expanded) {
       expanded = false;
       for (const s of this.solids()) {
+        if (s.slope) continue;
         if (Math.abs(s.y - floorY) > 1) continue;
         if (this.dynPlatforms.some((d) => d.solid === s)) continue;
         if (s.x <= right + 2 && s.x + s.w >= left - 2) {
@@ -991,7 +1893,7 @@ export class Game {
     }
     this.flames.push({
       x, y: floorY, halfW: 12, maxHalf, spreadL: 0, spreadR: 0,
-      left, right, plat, t: 0, life: 2.8,
+      left, right, plat, slopeSolid, t: 0, life: 2.8,
     });
     this.sfx.flameIgnite();
     this.burst(x, floorY - 6, "#f5a623", 14, 210);
@@ -1030,8 +1932,12 @@ export class Game {
           size: 3 + Math.random() * 4, grav: -160,
         });
       }
+      const flameY = f.slopeSolid
+        ? slopeSurfaceY(f.slopeSolid,
+            Math.max(f.slopeSolid.x, Math.min(f.slopeSolid.x + f.slopeSolid.w, p.x + p.w / 2)))
+        : f.y;
       if (!p.dead && p.x + p.w > f.x - f.spreadL && p.x < f.x + f.spreadR &&
-          p.y + p.h > f.y - 36 && p.y < f.y + 8) {
+          p.y + p.h > flameY - 36 && p.y < flameY + 8) {
         this.damagePlayer(f.x, 1);
       }
     }
@@ -1083,7 +1989,7 @@ export class Game {
 
   private updateAttack(dt: number) {
     const p = this.p;
-    const combo = WEAPONS[p.weapon].combo;
+    const combo = this.combo();
     if (p.attackStage < 0) {
       if (this.attackBuffer > 0 && p.hurtT <= 0) {
         // Gun reload / bomb cooldown gate (movement & switching stay free).
@@ -1139,7 +2045,7 @@ export class Game {
 
   private startSwing(stage: number) {
     const p = this.p;
-    const spec = WEAPONS[p.weapon].combo[stage];
+    const spec = this.combo()[stage];
     if (!spec) return;
     p.attackStage = stage;
     p.attackT = 0;
@@ -1182,6 +2088,8 @@ export class Game {
         this.burst(e.x + e.w / 2, e.y - 58, "#24406b", 8, 200);
       }
       this.texts.push({ x: e.x + e.w / 2, y: e.y - 30, text: "撃破!", color: "#ffb3a0", life: 0 });
+      const drop = this.rollDrop(ENEMY_DROP);
+      if (drop) this.spawnItem(drop, e.x + e.w / 2, e.y + e.h * 0.4);
     } else if (e.kind === "kite") {
       // Kite ninja is knocked sideways but stays airborne (no stun fall).
       e.vx = dir * Math.min(knock, 200);
@@ -1227,6 +2135,10 @@ export class Game {
         text: b.kind === "hanzo" ? "半蔵撃破!" : "大名撃破!",
         color: "#ffd75e", life: 0,
       });
+      // Bosses always drop an onigiri and three koban.
+      this.spawnItem("onigiri", b.x + b.w / 2, b.y + b.h * 0.4);
+      for (const off of [-34, 0, 34])
+        this.spawnItem("koban", b.x + b.w / 2 + off, b.y + b.h * 0.32);
       this.emitHud();
       return;
     }
@@ -1262,9 +2174,9 @@ export class Game {
 
   private applySlashHit(stage: number) {
     const p = this.p;
-    const spec = WEAPONS[p.weapon].combo[stage];
+    const spec = this.combo()[stage];
     if (!spec) return;
-    const finisher = p.weapon === "katana" && stage === 2;
+    const finisher = p.weapon === "katana" && stage >= 2;
     const sweep = p.weapon === "spear" && stage === 1;
     const cx = p.x + p.w / 2;
     const hitX0 = p.dir > 0 ? cx - 6 : cx - spec.range;
@@ -1278,7 +2190,7 @@ export class Game {
       hitAny = true;
       this.damageEnemy(
         e, spec.dmg, p.dir, spec.knock, finisher || sweep ? -260 : -120,
-        finisher ? "大斬り!" : sweep ? "薙ぎ払い!" : p.weapon === "spear" ? "突き!" : undefined,
+        finisher ? (stage >= 3 ? `${stage + 1}段目!` : "大斬り!") : sweep ? "薙ぎ払い!" : p.weapon === "spear" ? "突き!" : undefined,
       );
     }
     const b = this.boss;
@@ -1287,8 +2199,10 @@ export class Game {
         b.y + b.h >= p.y - yPad && b.y <= p.y + p.h + 16) {
       hitAny = true;
       this.damageBoss(spec.dmg, p.dir,
-        finisher ? "大斬り!" : sweep ? "薙ぎ払い!" : p.weapon === "spear" ? "突き!" : undefined);
+        finisher ? (stage >= 3 ? `${stage + 1}段目!` : "大斬り!") : sweep ? "薙ぎ払い!" : p.weapon === "spear" ? "突き!" : undefined);
     }
+    // Katana / spear also smash crates (and light trap crates) in arc.
+    this.hitCratesInBox(hitX0, hitX1, p.y - yPad, p.y + p.h + 10);
     if (hitAny) {
       this.sfx.hit(finisher || sweep);
       if (finisher || sweep) this.shake = Math.max(this.shake, 5);
@@ -1299,11 +2213,16 @@ export class Game {
     const p = this.p;
     const sx = p.x + p.w / 2 + p.dir * 62;
     const sy = p.y + 24; // shoulder height: clears a single crate
-    this.pProjectiles.push({
-      kind: "bullet", x: sx, y: sy, vx: p.dir * 1080, vy: 0,
-      life: 0, fuse: 0, dir: p.dir,
-    });
-    p.gunCd = GUN_RELOAD;
+    // Power Lv2+: scatter shot (centre ball 4, side pellets less).
+    for (const pellet of gunPelletsFor(this.powerLevel)) {
+      this.pProjectiles.push({
+        kind: "bullet", x: sx, y: sy,
+        vx: p.dir * 1080 * Math.cos(pellet.angle),
+        vy: 1080 * Math.sin(pellet.angle),
+        life: 0, fuse: 0, dir: p.dir, dmg: pellet.dmg,
+      });
+    }
+    p.gunCd = gunReloadFor(this.powerLevel);
     // Recoil: shove backward + small screen shake.
     p.vx -= p.dir * 215;
     this.shake = Math.max(this.shake, 3.5);
@@ -1318,11 +2237,17 @@ export class Game {
     const p = this.p;
     const sx = p.x + p.w / 2 + p.dir * 24;
     const sy = p.y + 14;
-    this.pProjectiles.push({
-      kind: "bomb", x: sx, y: sy,
-      vx: p.dir * 440 + p.vx * 0.32, vy: -455,
-      life: 0, fuse: 1.15, dir: p.dir,
-    });
+    // Power levels throw more bombs at once, fanned out.
+    const count = bombCountFor(this.powerLevel);
+    for (let i = 0; i < count; i++) {
+      const t = i - (count - 1) / 2;
+      this.pProjectiles.push({
+        kind: "bomb", x: sx + p.dir * t * 10, y: sy,
+        vx: p.dir * (440 + t * 95) + p.vx * 0.32,
+        vy: -500 + Math.abs(t) * 55,
+        life: 0, fuse: 1.15 + Math.abs(t) * 0.08, dir: p.dir, dmg: 5,
+      });
+    }
     p.bombCd = BOMB_COOLDOWN;
     this.sfx.bombThrow();
     this.emitHud();
@@ -1353,6 +2278,20 @@ export class Game {
         this.damageBoss(5, dx >= 0 ? 1 : -1, "爆発 5");
       }
     }
+    // The blast also smashes wooden crates caught in the radius and
+    // chain-lights trap crates with the short fuse.
+    for (const c of this.crates) {
+      if (c.state !== "intact" && c.state !== "falling") continue;
+      const s = c.solid;
+      const nearX = Math.max(s.x, Math.min(x, s.x + s.w));
+      const nearY = Math.max(s.y, Math.min(y, s.y + s.h));
+      const dx = nearX - x;
+      const dy = nearY - y;
+      if (dx * dx + dy * dy <= BOMB_RADIUS * BOMB_RADIUS) {
+        if (c.trap) this.igniteTrap(c, TRAP_CHAIN_FUSE_SEC);
+        else this.breakCrate(c);
+      }
+    }
   }
 
   private updatePProjectiles(dt: number) {
@@ -1369,7 +2308,17 @@ export class Game {
         pr.y += (pr.vy * dt) / steps;
         if (this.pointInSolid(pr.x, pr.y, pr.kind === "bomb")) {
           if (pr.kind === "bomb") this.explodeBomb(pr.x, pr.y - 6);
-          else this.burst(pr.x, pr.y, "#ffd75e", 7, 170);
+          else {
+            // A matchlock ball smashes the wooden crate it strikes
+            // (or lights a trap crate); other terrain just sparks.
+            const hitSolid = this.solidAt(pr.x, pr.y);
+            const crate = hitSolid ? this.crateBySolid.get(hitSolid) : undefined;
+            if (crate && (crate.state === "intact" || crate.state === "falling")) {
+              if (crate.trap) this.igniteTrap(crate);
+              else this.breakCrate(crate);
+            }
+            else this.burst(pr.x, pr.y, "#ffd75e", 7, 170);
+          }
           done = true;
           break;
         }
@@ -1379,7 +2328,7 @@ export class Game {
               pr.y > e.y - 3 && pr.y < e.y + e.h + 3) {
             if (pr.kind === "bomb") this.explodeBomb(pr.x, pr.y);
             else {
-              this.damageEnemy(e, 4, pr.dir, 340, -150, "鉄砲 4");
+              this.damageEnemy(e, pr.dmg, pr.dir, 340, -150, `鉄砲 ${pr.dmg}`);
               this.sfx.hit(true);
             }
             done = true;
@@ -1393,7 +2342,7 @@ export class Game {
             pr.y > b.y - 3 && pr.y < b.y + b.h + 3) {
           if (pr.kind === "bomb") this.explodeBomb(pr.x, pr.y);
           else {
-            this.damageBoss(4, pr.dir, "鉄砲 4");
+            this.damageBoss(pr.dmg, pr.dir, `鉄砲 ${pr.dmg}`);
             this.sfx.hit(true);
           }
           done = true;
@@ -1412,7 +2361,7 @@ export class Game {
   /** Katana / spear vs projectiles: arrows and shuriken cuttable; bullets not. */
   private cutProjectiles() {
     const p = this.p;
-    const stage = WEAPONS[p.weapon].combo[p.attackStage];
+    const stage = this.combo()[p.attackStage];
     if (!stage) return;
     const cx = p.x + p.w / 2;
     const hitX0 = p.dir > 0 ? cx - 14 : cx - stage.range - 8;
@@ -1430,17 +2379,20 @@ export class Game {
     this.projectiles = this.projectiles.filter((pr) => pr.life < 90);
   }
 
+  /** Point inside a solid body; for slopes, below the surface line. */
+  private pointInBody(s: Solid, x: number, y: number): boolean {
+    if (x < s.x || x > s.x + s.w || y > s.y + s.h) return false;
+    return s.slope ? y >= slopeSurfaceY(s, x) : y >= s.y;
+  }
+
   private pointInSolid(x: number, y: number, ignoreOneWay = false): boolean {
     return this.solids().some(
-      (s) => !(ignoreOneWay && s.oneWay) &&
-        x >= s.x && x <= s.x + s.w && y >= s.y && y <= s.y + s.h,
+      (s) => !(ignoreOneWay && s.oneWay) && this.pointInBody(s, x, y),
     );
   }
 
   private solidAt(x: number, y: number): Solid | undefined {
-    return this.solids().find(
-      (s) => x >= s.x && x <= s.x + s.w && y >= s.y && y <= s.y + s.h,
-    );
+    return this.solids().find((s) => this.pointInBody(s, x, y));
   }
 
   private updateProjectiles(dt: number) {
@@ -1468,11 +2420,21 @@ export class Game {
         pr.y += (pr.vy * dt) / steps;
         const hitSolid = this.solidAt(pr.x, pr.y);
         if (hitSolid) {
-          if (pr.kind === "fire") {
+          const trapCrate = this.crateBySolid.get(hitSolid);
+          if (trapCrate?.trap &&
+              (trapCrate.state === "intact" || trapCrate.state === "falling")) {
+            // Any attack lights the fuse — even an enemy's shot.
+            this.igniteTrap(trapCrate, pr.kind === "fire" ? 0.45 : TRAP_FUSE_SEC);
+            pr.life = 99;
+          } else if (pr.kind === "fire") {
             // Fire lands: ignite a flame patch that spreads sideways
             // along the floor it fell on.
             pr.life = 99;
-            if (pr.vy > 0) this.igniteFlame(pr.x, hitSolid.y, hitSolid);
+            if (pr.vy > 0) this.igniteFlame(
+              pr.x,
+              hitSolid.slope ? slopeSurfaceY(hitSolid, pr.x) : hitSolid.y,
+              hitSolid,
+            );
             else this.burst(pr.x, pr.y, "#f5a623", 12, 200);
           } else if (pr.kind === "arrow") {
             pr.stuckT = 1.6; // sticks into wood / earth, then fades
@@ -1550,6 +2512,8 @@ export class Game {
     const p = this.p;
     if (p.invincible > 0 || p.dead || this.phase !== "playing") return;
     p.hp -= dmg;
+    // Taking damage never reduces the koban wallet; only game over
+    // halves it (applyGameOverKobanLoss).
     p.invincible = 1.25;
     p.hurtT = 0.38;
     p.attackStage = -1;
@@ -1562,13 +2526,73 @@ export class Game {
     if (p.hp <= 0) {
       p.dead = true;
       p.deadT = 0;
+      this.applyGameOverKobanLoss();
       this.sfx.gameOver();
+    }
+    this.emitHud();
+  }
+
+  /**
+   * Game over halves the koban wallet (floor: 7 -> 3, 1 -> 0), once
+   * per run, and persists it immediately. Editor test play is exempt.
+   */
+  private applyGameOverKobanLoss() {
+    if (this.kobanLossApplied) return;
+    this.kobanLossApplied = true;
+    const before = this.koban;
+    const after = this.kobanEarning ? Math.floor(before / 2) : before;
+    this.gameOverKoban = { before, after };
+    if (after !== before) {
+      this.koban = after;
+      this.onKobanChange?.(after);
+      this.texts.push({
+        x: this.p.x + this.p.w / 2, y: this.p.y - 34,
+        text: `小判 半分に… 残り${after}枚`, color: "#ffb3a0", life: 0,
+      });
+    }
+  }
+
+  /**
+   * Falling into water or a bottomless hole is instant death: HP goes
+   * straight to 0 regardless of invincibility (it is a fall, not a hit).
+   * The game-over screen follows after the usual death pause — shorter
+   * for a hole, where the body is already off-screen.
+   */
+  private killPlayerByFall(cause: "water" | "hole", surfaceY?: number) {
+    const p = this.p;
+    if (p.dead || this.phase !== "playing") return;
+    p.hp = 0;
+    p.dead = true;
+    p.deadT = cause === "hole" ? 0.7 : 0;
+    p.attackStage = -1;
+    p.vx *= 0.3;
+    this.shake = Math.max(this.shake, 6);
+    this.applyGameOverKobanLoss();
+    this.sfx.gameOver();
+    if (cause === "water") {
+      this.burst(p.x + p.w / 2, (surfaceY ?? p.y + p.h) + 4, "#7ec8f2", 26, 260);
+      this.texts.push({
+        x: p.x + p.w / 2, y: (surfaceY ?? p.y) - 18,
+        text: "堀に落ちた!", color: "#bfe3ff", life: 0,
+      });
     }
     this.emitHud();
   }
 
   private checkHazards() {
     const p = this.p;
+    // Water first: falling in is instant death, even if a spike bed
+    // overlaps the same spot. The boundary is the feet sinking 8px
+    // below the surface (h.y + 8) with the body over the water — merely
+    // grazing the surface line while jumping across does not kill.
+    for (const h of this.level.hazards) {
+      if (h.kind !== "water") continue;
+      if (p.x + p.w - 8 > h.x && p.x + 8 < h.x + h.w &&
+          p.y + p.h > h.y + 8 && p.y < h.y + h.h) {
+        this.killPlayerByFall("water", h.y);
+        return;
+      }
+    }
     for (const h of this.level.hazards) {
       const overlap = p.x + p.w - 8 > h.x && p.x + 8 < h.x + h.w && p.y + p.h > h.y + 6 && p.y < h.y + h.h;
       if (!overlap) continue;
@@ -1582,26 +2606,107 @@ export class Game {
         const wasInvincible = p.invincible > 0;
         this.damagePlayer(pcx - dirOut * 40, 1);
         if (!wasInvincible && !p.dead) p.vy = -540;
-      } else if (h.kind === "water" && p.y + p.h > h.y + 8) {
-        // Fell in the moat: lose 1 HP and climb back to the last safe ground.
-        if (p.invincible <= 0) {
-          p.hp -= 1;
-          this.sfx.hurt();
-          this.burst(p.x + p.w / 2, h.y + 6, "#7ec8f2", 20, 240);
-          if (p.hp <= 0) {
-            p.dead = true; p.deadT = 0; this.sfx.gameOver();
-          } else {
-            p.x = p.lastGroundX; p.y = p.lastGroundY - 4;
-            p.vx = 0; p.vy = 0; p.invincible = 1.25;
-            this.texts.push({ x: p.x + p.w / 2, y: p.y - 14, text: "堀に落ちた!", color: "#bfe3ff", life: 0 });
-          }
-          this.emitHud();
-        }
+      }
+      // Water is handled above (instant death); spikes keep the old
+      // rule: 1 damage and a bounce toward the nearest edge, so a spike
+      // pit (including the karakuri lower storey) stays escapable.
+    }
+    // Bottomless hole: fell past the bottom of the world. No floor in
+    // any preset or custom stage (grid bottom row top is 528) can be
+    // landed on from here, so this is death, not a teleport back.
+    if (p.y > VIEW_H + 80 && !p.dead) {
+      this.killPlayerByFall("hole");
+    }
+  }
+
+  /**
+   * Enemy fall death: knocked (or otherwise ending up) in water or a
+   * bottomless hole counts as defeated — kill count and the karakuri
+   * gate's remaining-enemy count both move. Spikes do not do this: an
+   * enemy in a spike pit stays alive (and shootable) as before.
+   */
+  private defeatEnemyByFall(e: Enemy, cause: "water" | "hole", surfaceY?: number) {
+    if (e.state === "dead") return;
+    e.hp = 0;
+    e.state = "dead";
+    e.t = 0;
+    e.chargeT = 0;
+    this.kills++;
+    this.sfx.enemyDown();
+    if (cause === "water") {
+      this.burst(e.x + e.w / 2, (surfaceY ?? e.y + e.h) + 4, "#7ec8f2", 22, 240);
+      this.texts.push({
+        x: e.x + e.w / 2, y: (surfaceY ?? e.y) - 16,
+        text: "落下撃破!", color: "#bfe3ff", life: 0,
+      });
+    }
+    this.emitHud();
+  }
+
+  /**
+   * Would stepping to footX (a world x at the enemy's leading edge) be
+   * safe footing? Safe means a solid top at or below the feet within
+   * maxDrop px, with no water / spike surface above that landing.
+   * A moat (water over a floor 72px down), a spike pit, a bottomless
+   * hole (no support at all) and a long drop to a lower storey all read
+   * unsafe; a step down onto a crate / bridge end / lower bank (<=68px)
+   * reads safe. This is what keeps enemies from walking, chasing or
+   * retreating into water and holes of their own accord — knockback
+   * (stun state) is deliberately not guarded, so they can still be
+   * pushed in.
+   */
+  private isStepSafe(e: Enemy, footX: number, maxDrop = 68): boolean {
+    const bottom = e.y + e.h;
+    let supportTop = Infinity;
+    for (const sol of this.solids()) {
+      if (footX < sol.x || footX > sol.x + sol.w) continue;
+      if (sol.slope) {
+        // Slope surface at the leading foot: uphill it sits above the
+        // feet (a step up onto the slope, up to ~40px for the steep
+        // gradient at the probe distance), downhill below them. Both
+        // are safe footing, so patrol / chase / retreat follow the
+        // slope instead of treating its foot as a cliff edge.
+        const surf = slopeSurfaceY(sol, footX);
+        const riseAllowance = maxDrop === Infinity ? 170 : 42;
+        if (surf >= bottom - riseAllowance)
+          supportTop = Math.min(supportTop, Math.max(surf, bottom - riseAllowance));
+      } else if (sol.y >= bottom - 4) {
+        supportTop = Math.min(supportTop, sol.y);
       }
     }
-    if (p.y > VIEW_H + 80 && !p.dead) {
-      p.x = p.lastGroundX; p.y = p.lastGroundY - 4; p.vx = 0; p.vy = 0;
+    if (supportTop === Infinity || supportTop - bottom > maxDrop) return false;
+    for (const h of this.level.hazards) {
+      if (footX > h.x && footX < h.x + h.w &&
+          h.y < supportTop && h.y + h.h > bottom - 30)
+        return false;
     }
+    return true;
+  }
+
+  /** Leading-edge x if the enemy moved with velocity vx for one step. */
+  private stepFootX(e: Enemy, vx: number, dt: number): number {
+    return vx > 0 ? e.x + e.w + vx * dt + 2 : e.x + vx * dt - 2;
+  }
+
+  /**
+   * Ballistic landing check for voluntary jumps (ninja backflip, bowman
+   * wall hop): where would the centre come down, and is that footing
+   * (any drop height, but not water / spikes / a hole)? Without this a
+   * ninja cornered at a moat bank would backflip straight into it.
+   */
+  private jumpLandingSafe(e: Enemy, vx: number, vy: number): boolean {
+    const airTime = (2 * Math.abs(vy)) / GRAVITY;
+    const startCx = e.x + e.w / 2;
+    const landingCx = startCx + vx * airTime;
+    // Every column along the trajectory must be safe footing too:
+    // leaping clean over a moat / hole / spike bed to the far bank is
+    // still voluntarily crossing it, so it is suppressed the same way.
+    const steps = Math.max(2, Math.ceil(Math.abs(landingCx - startCx) / 16));
+    for (let i = 0; i <= steps; i++) {
+      const x = startCx + ((landingCx - startCx) * i) / steps;
+      if (!this.isStepSafe(e, x, Infinity)) return false;
+    }
+    return true;
   }
 
   private updateEnemy(e: Enemy, dt: number) {
@@ -1622,16 +2727,28 @@ export class Game {
       }
       e.vy = Math.min(980, e.vy + GRAVITY * dt);
       e.vx *= Math.pow(0.02, dt);
-      e.grounded = this.collide(e, dt);
+      e.grounded = this.collide(e, dt, e.grounded);
       return;
     }
-    if (e.y > VIEW_H + 140) {
-      // Knocked out of the world (pit / off a roof): counts as defeated so
+    if (e.kind !== "kite") {
+      // Water: feet sunk 8px below the surface, same boundary as the
+      // player. Checked before any AI movement so a knocked-in enemy
+      // cannot walk itself back out. The kite ninja flies, so it is
+      // exempt; bosses never enter this path at all.
+      for (const h of this.level.hazards) {
+        if (h.kind !== "water") continue;
+        if (e.x + e.w - 6 > h.x && e.x + 6 < h.x + h.w &&
+            e.y + e.h > h.y + 8 && e.y < h.y + h.h) {
+          this.defeatEnemyByFall(e, "water", h.y);
+          return;
+        }
+      }
+    }
+    if (e.y > VIEW_H + 40) {
+      // Knocked into a bottomless hole (fully below the screen; no
+      // floor top exists down there to land on): counts as defeated so
       // the gate goal can never soft-lock on an unreachable enemy.
-      e.state = "dead";
-      e.t = 0;
-      this.kills++;
-      this.emitHud();
+      this.defeatEnemyByFall(e, "hole");
       return;
     }
     if (e.kind === "kite") {
@@ -1656,8 +2773,17 @@ export class Game {
     e.retreating = false;
     switch (e.state) {
       case "patrol": {
-        if (Math.abs(ecx - e.homeX) > 105) e.dir = ecx > e.homeX ? -1 : 1;
-        e.vx = e.dir * spec.speed;
+        // Home-range turn, suppressed briefly after an edge/wall turn
+        // so an enemy whose home lies across a pit does not immediately
+        // turn back toward the edge it just avoided.
+        if (e.turnCd <= 0 && Math.abs(ecx - e.homeX) > 105)
+          e.dir = ecx > e.homeX ? -1 : 1;
+        // Airborne (spawn drop, platform fell away, knockback): keep
+        // the momentum instead of steering — voluntary movement is a
+        // grounded decision, and air-steering would let a knocked-back
+        // enemy rescue itself from a pit.
+        if (e.grounded) e.vx = e.dir * spec.speed;
+        else e.vx *= Math.pow(0.35, dt);
         if (seesPlayer) e.state = "chase";
         break;
       }
@@ -1669,20 +2795,20 @@ export class Game {
         // (engage <100, disengage >=124) keeps jump-overs from toggling.
         if (!ranged && dy >= 124) {
           e.state = "patrol";
-          e.vx = e.dir * spec.speed;
+          if (e.grounded) e.vx = e.dir * spec.speed;
           break;
         }
         if (!seesPlayer && adx > spec.sight + 90) { e.state = "patrol"; break; }
         if (spec.behavior === "melee" || spec.behavior === "spear") {
-          if (adx <= spec.attackRange && dy < 84) {
+          if (adx <= spec.attackRange && dy < 84 && e.grounded) {
             e.state = "windup"; e.t = spec.windup; e.vx = 0;
           } else if (adx <= 36 && dy >= 84) {
             // Almost directly above/below but out of reach (e.g. player on
             // a low platform overhead): stand guard keeping the current
             // facing rather than pacing back and forth under them. Moving
             // sideways or dropping to this level resumes the fight.
-            e.vx *= Math.pow(0.001, dt);
-          } else {
+            if (e.grounded) e.vx *= Math.pow(0.001, dt);
+          } else if (e.grounded) {
             e.vx = e.dir * spec.chaseSpeed;
           }
         } else if ((adx < 56 && dy >= 64) || adx < 24) {
@@ -1690,24 +2816,33 @@ export class Game {
           // overlapping): hold position and facing. Retreating, leaping or
           // firing straight up/down here only produced direction flips
           // and wasted shots into the roof/platform between them.
-          e.vx *= Math.pow(0.001, dt);
+          if (e.grounded) e.vx *= Math.pow(0.001, dt);
         } else {
           // Ranged: keep a firing distance, back away when crowded.
-          if (spec.behavior === "ninja" && adx < 165 && e.leapCd <= 0 && e.grounded) {
+          // The ninja backflip is voluntary: only leap if the landing
+          // spot is footing, never backward into water or a hole.
+          if (spec.behavior === "ninja" && adx < 165 && e.leapCd <= 0 && e.grounded &&
+              this.jumpLandingSafe(e, -e.dir * 335, -640)) {
             e.state = "leap"; e.t = 0.62; e.leapCd = 2.4;
             e.vx = -e.dir * 335; e.vy = -640; e.grounded = false;
             this.sfx.leap();
             this.burst(ecx, e.y + e.h - 2, "#9fb4c8", 7, 120);
             break;
           }
-          if (adx < spec.minRange) {
+          const retreatSpeed = spec.behavior === "ninja" ? 215 : spec.behavior === "bow" ? 138 : 78;
+          const retreatVx = -e.dir * retreatSpeed;
+          if (adx < spec.minRange && e.grounded &&
+              this.isStepSafe(e, this.stepFootX(e, retreatVx, dt))) {
+            // Back away — but only onto safe footing. At a moat bank /
+            // cliff edge the retreat stops here instead of backing in.
             e.retreating = true;
-            const retreatSpeed = spec.behavior === "ninja" ? 215 : spec.behavior === "bow" ? 138 : 78;
-            e.vx = -e.dir * retreatSpeed;
+            e.vx = retreatVx;
           } else if (adx > spec.attackRange) {
-            e.vx = e.dir * spec.chaseSpeed;
+            if (e.grounded) e.vx = e.dir * spec.chaseSpeed;
           } else {
-            e.vx *= Math.pow(0.001, dt);
+            // In firing range, or cornered at an edge with nowhere to
+            // retreat to: stand and shoot rather than fall.
+            if (e.grounded) e.vx *= Math.pow(0.001, dt);
             if (e.cooldown <= 0 && e.grounded) {
               e.state = "windup"; e.t = spec.windup; e.vx = 0;
               e.aimAngle = Math.atan2(p.y + p.h * 0.45 - (e.y + 30), dx);
@@ -1740,7 +2875,7 @@ export class Game {
       case "strike": {
         if (spec.behavior === "melee" || spec.behavior === "spear") {
           const reach = spec.behavior === "spear" ? 178 : spec.attackRange + 26;
-          e.vx = e.dir * (spec.behavior === "spear" ? 205 : 150);
+          if (e.grounded) e.vx = e.dir * (spec.behavior === "spear" ? 205 : 150);
           if (!e.struck && adx < reach && adx > 12 && dy < 84 && Math.sign(dx) === e.dir) {
             e.struck = true;
             this.damagePlayer(ecx, spec.dmg);
@@ -1772,32 +2907,61 @@ export class Game {
         break;
       }
     }
+    // Slope speed for enemies, mirroring the player: slower uphill,
+    // faster downhill (steep gradient 2 is the extreme). Applied to
+    // states whose vx is set fresh each step; a recovering enemy on a
+    // steep slope slides down a little, windup plants the feet.
+    if (e.grounded && e.slopeGrad !== 0) {
+      const abs = Math.abs(e.slopeGrad);
+      if ((e.state === "patrol" || e.state === "chase" || e.state === "strike") && e.vx !== 0) {
+        const up = Math.sign(e.vx) === Math.sign(e.slopeGrad);
+        e.vx *= up
+          ? (abs >= 1.5 ? 0.6 : abs >= 0.75 ? 0.85 : 0.95)
+          : (abs >= 1.5 ? 1.2 : abs >= 0.75 ? 1.12 : 1.05);
+      } else if (e.state === "recover" && abs >= 1.5) {
+        e.vx += -Math.sign(e.slopeGrad) * 520 * dt;
+        e.vx = Math.max(-190, Math.min(190, e.vx));
+      }
+    }
+    // Edge guard for voluntary grounded movement (patrol, chase,
+    // retreat, strike lunge, recover slide): if the next step's leading
+    // edge would leave safe footing — water, spikes, a hole, a long
+    // drop — stop there. Patrol turns around; chase / retreat / strike
+    // hold position facing the player. Stun (knockback) and leap are
+    // not guarded: being pushed in still works, and the leap's landing
+    // was checked before jumping. On a perch narrower than the body
+    // both directions read unsafe and the enemy simply stays put.
+    if (e.grounded && e.vx !== 0 &&
+        (e.state === "patrol" || e.state === "chase" ||
+         e.state === "strike" || e.state === "recover") &&
+        !this.isStepSafe(e, this.stepFootX(e, e.vx, dt))) {
+      if (e.state === "patrol") {
+        e.dir = (Math.sign(e.vx) * -1) as 1 | -1;
+        e.turnCd = Math.max(e.turnCd, 1.1);
+      }
+      e.vx = 0;
+      e.retreating = false;
+    }
     e.vy = Math.min(980, e.vy + GRAVITY * dt);
     const beforeX = e.x;
     const wasGrounded = e.grounded;
-    e.grounded = this.collide(e, dt);
-    // Turn around at ledges while patrolling (roof edges, moat banks,
-    // platform ends) instead of walking off into the pit below. Chasing
-    // enemies may still drop down after the player.
-    if (e.state === "patrol" && e.grounded && e.turnCd <= 0) {
-      const footX = e.x + e.w / 2 + e.dir * (e.w / 2 + 8);
-      const bottom = e.y + e.h;
-      const supported = this.solids().some((s) =>
-        footX >= s.x && footX <= s.x + s.w && s.y >= bottom - 4 && s.y <= bottom + 30);
-      // Turn cooldown: on a perch narrower than the probe span (single
-      // crate) both sides read unsupported, and without the cooldown the
-      // enemy flipped every frame instead of walking off.
-      if (!supported) { e.dir = (e.dir * -1) as 1 | -1; e.turnCd = 0.45; }
-    }
+    e.grounded = this.collide(e, dt, e.grounded);
     // Turn around at walls while patrolling on the ground
     if (Math.abs(e.x - beforeX) < Math.abs(e.vx * dt) * 0.3 && Math.abs(e.vx) > 10) {
       if (e.state === "patrol" && e.turnCd <= 0) {
         e.dir = (e.dir * -1) as 1 | -1;
         e.turnCd = 0.45;
       }
-      // A cornered bowman hops backward over crates / fences.
+      // A cornered bowman hops backward over crates / fences — only
+      // if the landing spot is footing. If the hop would land in water
+      // or a hole, it stands its ground and shoots instead.
       else if (e.retreating && spec.behavior === "bow" && wasGrounded) {
-        e.vy = -590; e.vx = -e.dir * 240; e.grounded = false;
+        if (this.jumpLandingSafe(e, -e.dir * 240, -590)) {
+          e.vy = -590; e.vx = -e.dir * 240; e.grounded = false;
+        } else if (e.cooldown <= 0) {
+          e.state = "windup"; e.t = spec.windup; e.vx = 0;
+          e.aimAngle = Math.atan2(p.y + p.h * 0.45 - (e.y + 30), dx);
+        }
       }
     }
     // Contact damage only from close-combat kinds (ranged kinds back off).
@@ -1873,7 +3037,7 @@ export class Game {
       b.t += dt;
       b.vy = Math.min(980, b.vy + GRAVITY * dt);
       b.vx *= Math.pow(0.02, dt);
-      b.grounded = this.collide(b, dt);
+      b.grounded = this.collide(b, dt, b.grounded);
       return;
     }
 
@@ -1906,7 +3070,7 @@ export class Game {
         this.emitHud();
       }
       b.vy = Math.min(980, b.vy + GRAVITY * dt);
-      b.grounded = this.collide(b, dt);
+      b.grounded = this.collide(b, dt, b.grounded);
       return;
     }
 
@@ -2077,7 +3241,7 @@ export class Game {
               dir: sx < pcx ? 1 : -1, homeX: sx,
               state: "chase", t: 0, flash: 0, animT: 0, struck: false,
               grounded: false, cooldown: 0.8, leapCd: 0, aimAngle: Math.PI,
-              retreating: false, turnCd: 0, summoned: true,
+              retreating: false, turnCd: 0, summoned: true, slopeGrad: 0,
               homeY: GROUND_Y, chargeT: 0,
             });
             this.totalEnemies++;
@@ -2113,7 +3277,7 @@ export class Game {
         break;
     }
     b.vy = Math.min(980, b.vy + GRAVITY * dt);
-    b.grounded = this.collide(b, dt);
+    b.grounded = this.collide(b, dt, b.grounded);
     // Stay inside the arena.
     b.x = Math.max(bs.arenaLeft + 30, Math.min(bs.arenaRight - b.w - 8, b.x));
     // Contact damage while chasing / recovering (not during intro/stun).
@@ -2401,37 +3565,116 @@ export class Game {
     else if (Math.abs(p.vx) > 24) anim = "walk";
     if (anim !== p.anim) { p.anim = anim; p.animT = 0; }
     else p.animT += dt;
-    // Speed-linked stride phase for the sprite-mode walk/run cycles.
-    if (anim === "walk") p.stride += dt * (5 + Math.abs(p.vx) / 18);
-    else if (anim === "run") p.stride += dt * Math.min(21, 9 + Math.abs(p.vx) / 26);
+    // Distance-linked stride phase for the pixel-art 8-frame walk/run
+    // cycles: one frame per ~16px walked / ~19px run, so the feet track
+    // the ground speed instead of skating.
+    if (anim === "walk") p.stride += (Math.abs(p.vx) * dt) / 16;
+    else if (anim === "run") p.stride += (Math.abs(p.vx) * dt) / 19;
   }
 
   // --- rendering ----------------------------------------------------------
-  private sprite(name: string): SpriteRect | undefined { return SPRITES[name]; }
+  // --- pixel-art （素材版） drawing ---------------------------------------
+  private pixel(name: string): PixelRect | undefined { return PIXEL_SPRITES[name]; }
 
-  private drawSprite(
-    name: string, cx: number, bottom: number, targetH: number,
-    flip = false, alpha = 1, tint?: string,
+  /**
+   * Draw one pixel-art frame anchored by its body centroid (ax) with the
+   * body's bottom edge (feet) planted on `bottom`, at a fixed per-character
+   * scale so poses of different frame sizes keep the same body size.
+   */
+  private drawPixel(
+    name: string, cx: number, bottom: number, scale: number,
+    flip = false, alpha = 1, tint?: string, rot = 0,
   ) {
-    const r = this.sprite(name);
-    if (!r || !this.atlasReady) return;
-    const scale = targetH / r.h;
-    const w = r.w * scale;
+    const r = this.pixel(name);
+    if (!r || !this.pixelReady) return;
     const ctx = this.ctx;
+    // Frames cut at a different native size carry `s` so one per-character
+    // scale still gives every pose the same body size.
+    const sc = scale * (r.s ?? 1);
     ctx.save();
     ctx.globalAlpha = alpha;
     ctx.translate(cx, bottom);
+    if (rot) {
+      // Rotate about the frame's centre (kite sway, gear oscillation).
+      ctx.translate(0, -r.feet * sc * 0.5);
+      ctx.rotate(rot);
+      ctx.translate(0, r.feet * sc * 0.5);
+    }
     if (flip) ctx.scale(-1, 1);
+    const dx = -r.ax * sc;
+    const dy = -r.feet * sc;
+    const w = r.w * sc;
+    const h = r.h * sc;
     if (tint) {
-      const img = this.tinted(name, this.atlas, r, tint);
-      ctx.drawImage(img, -w / 2, -targetH, w, targetH);
+      ctx.drawImage(this.tinted(name, r, tint), dx, dy, w, h);
     } else {
-      ctx.drawImage(this.atlas, r.x, r.y, r.w, r.h, -w / 2, -targetH, w, targetH);
+      ctx.drawImage(this.pixelAtlas, r.x, r.y, r.w, r.h, dx, dy, w, h);
     }
     ctx.restore();
   }
 
-  private tinted(name: string, img: HTMLImageElement, r: SpriteRect, color: string): HTMLCanvasElement {
+  /** Pixel frame drawn to an exact height (decor / props), feet on bottom. */
+  private drawPixelH(
+    name: string, cx: number, bottom: number, targetH: number,
+    flip = false, alpha = 1,
+  ) {
+    const r = this.pixel(name);
+    if (!r) return;
+    this.drawPixel(name, cx, bottom, targetH / (r.feet * (r.s ?? 1)), flip, alpha);
+  }
+
+  /** Pixel frame stretched into an exact rect (crate flush on the ground). */
+  private drawPixelRect(name: string, x: number, y: number, w: number, h: number, alpha = 1) {
+    const r = this.pixel(name);
+    if (!r || !this.pixelReady) return;
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.drawImage(this.pixelAtlas, r.x, r.y, r.w, r.h, x, y, w, h);
+    ctx.restore();
+  }
+
+  /**
+   * Repeat a terrain tile over a rect. Alternate mirror flips break up the
+   * repeat period; `srcFracY` crops the source vertically (roof slabs and
+   * wooden platforms are thinner than a full tile).
+   */
+  private drawPixelTiles(
+    name: string, x: number, y: number, w: number, h: number,
+    tileW = TILE, tileH = TILE, srcFracY = 1, alpha = 1,
+  ) {
+    const r = this.pixel(name);
+    if (!r || !this.pixelReady) return;
+    const ctx = this.ctx;
+    const cols = Math.ceil(w / tileW);
+    const rows = Math.ceil(h / tileH);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.beginPath();
+    ctx.rect(x, y, w, h);
+    ctx.clip();
+    for (let i = 0; i < cols; i++) {
+      for (let j = 0; j < rows; j++) {
+        const tx = x + i * tileW;
+        const ty = y + j * tileH;
+        if (tx + tileW < this.camX - 60 || tx > this.camX + VIEW_W + 60) continue;
+        const flipX = (Math.floor(tx / tileW) % 2 + 2) % 2 === 1;
+        const flipY = srcFracY >= 1 && j % 2 === 1 && name === "tileDirt";
+        ctx.save();
+        ctx.translate(tx + tileW / 2, ty + tileH / 2);
+        ctx.scale(flipX ? -1 : 1, flipY ? -1 : 1);
+        // +1px overlap hides hairline gaps when the canvas is scaled.
+        ctx.drawImage(
+          this.pixelAtlas, r.x, r.y, r.w, r.h * srcFracY,
+          -tileW / 2 - 0.5, -tileH / 2 - 0.5, tileW + 1, tileH + 1,
+        );
+        ctx.restore();
+      }
+    }
+    ctx.restore();
+  }
+
+  private tinted(name: string, r: PixelRect, color: string): HTMLCanvasElement {
     const key = `${name}:${color}`;
     const cached = this.tintCache.get(key);
     if (cached) return cached;
@@ -2439,7 +3682,7 @@ export class Game {
     c.width = r.w; c.height = r.h;
     const g = c.getContext("2d");
     if (g) {
-      g.drawImage(img, r.x, r.y, r.w, r.h, 0, 0, r.w, r.h);
+      g.drawImage(this.pixelAtlas, r.x, r.y, r.w, r.h, 0, 0, r.w, r.h);
       g.globalCompositeOperation = "source-atop";
       g.fillStyle = color;
       g.fillRect(0, 0, r.w, r.h);
@@ -2449,74 +3692,51 @@ export class Game {
   }
 
   /**
-   * Sprite-mode player from the new hero motion sheet. Frames are drawn at
-   * a fixed scale (idle 141px -> ~92px tall, matching the old sprite and
-   * the 76px collision box) and bottom-aligned so the feet stay planted
-   * whatever the pose height; walk/turn rows are drawn slightly smaller
-   * on the sheet, so they get a compensating scale. The horizontal anchor
-   * is each frame's alpha centroid (ax), not the bbox centre.
+   * Current pixel-art frame for the player state. Frame counts follow the
+   * template sheet: idle 4 (breathing cycle), walk/run 8 (distance-linked
+   * stride), jump/fall 2, skid 3; turn and hurt keep the previous sheet's
+   * single frames (the redrawn turn row became a spear pose and its hurt
+   * row a faded ghost).
    */
-  private drawHeroSprite(
-    name: string, cx: number, bottom: number, scaleMul: number,
-    flip: boolean, alpha: number, tint?: string,
-  ) {
-    const r = HERO_SPRITES[name];
-    if (!r || !this.heroReady) return;
-    const scale = (92 / 141) * scaleMul;
-    const w = r.w * scale;
-    const h = r.h * scale;
-    const ctx = this.ctx;
-    ctx.save();
-    ctx.globalAlpha = alpha;
-    ctx.translate(cx, bottom);
-    if (flip) ctx.scale(-1, 1);
-    if (tint) {
-      const img = this.tinted(`hero:${name}`, this.heroAtlas, r, tint);
-      ctx.drawImage(img, -r.ax * scale, -h, w, h);
-    } else {
-      ctx.drawImage(this.heroAtlas, r.x, r.y, r.w, r.h, -r.ax * scale, -h, w, h);
+  private heroFrame(): string {
+    const p = this.p;
+    switch (p.anim) {
+      case "walk": return `heroWalk${Math.floor(p.stride) % 8}`;
+      case "run": return `heroRun${Math.floor(p.stride) % 8}`;
+      case "skid": return `heroSkid${Math.min(2, Math.floor(p.animT / 0.08))}`;
+      case "turn": return "heroTurn";
+      case "jump": return p.animT < 0.18 ? "heroJump0" : "heroJump1";
+      case "fall":
+        if (p.grounded) return "heroFall1"; // landing crouch
+        return p.animT < 0.18 ? "heroFall0" : "heroFall1";
+      case "hurt": return "heroHurt";
+      case "down": return p.deadT < 0.4 ? "heroDead1" : "heroDead2";
+      default: return `heroIdle${Math.floor(p.animT / 0.525) % 4}`;
     }
-    ctx.restore();
   }
 
-  /** Current hero-sheet frame for the player state, with its row scale. */
-  private heroFrame(): { name: string; scaleMul: number } {
+  /** Pixel-art attack frame for the current weapon/stage at progress q. */
+  private heroAttackFrame(q: number): string {
     const p = this.p;
-    const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
-    switch (p.anim) {
-      case "walk":
-        return { name: `walk${Math.floor(p.stride) % 11}`, scaleMul: 1.03 };
-      case "run":
-        return { name: `run${Math.floor(p.stride) % 11}`, scaleMul: 1 };
-      case "skid":
-        // 0.22s brake window: play the whole skid sequence once.
-        return { name: `skid${Math.min(10, Math.floor(clamp01(p.animT / 0.22) * 11))}`, scaleMul: 1 };
-      case "turn":
-        // 0.16s turn window: sample the full rotation (incl. back view).
-        return { name: `turn${Math.min(11, Math.floor(clamp01(p.animT / 0.16) * 12))}`, scaleMul: 1.24 };
-      case "jump": {
-        // Rising: frame follows vertical speed (crouch -> tucked rise).
-        const idx = Math.min(10, Math.floor(clamp01((p.vy + 800) / 840) * 11));
-        return { name: `jump${idx}`, scaleMul: 1 };
-      }
-      case "fall":
-        if (p.grounded) {
-          // Landing crouch (landT window), ending in the prone frame.
-          const idx = 8 + Math.min(2, Math.floor(clamp01(p.animT / 0.09) * 3));
-          return { name: `fall${idx}`, scaleMul: 1 };
-        }
-        return { name: `fall${Math.min(7, Math.floor(p.animT * 14))}`, scaleMul: 1 };
-      case "hurt":
-        return { name: `hurt${Math.min(4, Math.floor(clamp01(p.animT / 0.26) * 5))}`, scaleMul: 1 };
-      case "down":
-        // Full damage sequence to lying flat over ~1.1s, then hold.
-        return { name: `hurt${Math.min(11, Math.floor(clamp01(p.deadT / 1.1) * 12))}`, scaleMul: 1 };
-      default: {
-        // Idle: ping-pong so the lean/step at the end eases back.
-        const seq = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
-        const idx = seq[Math.floor(p.animT * 5) % seq.length] ?? 0;
-        return { name: `idle${idx}`, scaleMul: 1 };
-      }
+    const pick = (seq: string[]) =>
+      seq[Math.min(seq.length - 1, Math.floor(q * seq.length))] ?? seq[0] ?? "heroIdle0";
+    switch (p.weapon) {
+      case "katana":
+        // Stages 1-2 are 4-frame slash sequences from the template sheet;
+        // the finisher keeps the previous sheet's overhead slash.
+        if (p.attackStage === 1 || p.attackStage === 3 || p.attackStage === 5)
+          return pick(["heroKatanaB0", "heroKatanaB1", "heroKatanaB2", "heroKatanaB3"]);
+        if (p.attackStage >= 2) return "heroKatanaC";
+        return pick(["heroKatanaA0", "heroKatanaA1", "heroKatanaA2", "heroKatanaA3"]);
+      case "spear":
+        if (p.attackStage >= 1) return pick(["heroSpearS0", "heroSpearS1", "heroSpearS2"]);
+        // The redrawn sheet's turn row is an airborne spear thrust.
+        if (!p.grounded) return pick(["heroSpearAir0", "heroSpearAir1", "heroSpearAir1"]);
+        return pick(["heroSpearT0", "heroSpearT1", "heroSpearT2"]);
+      case "gun":
+        return pick(["heroGun0", "heroGun1", "heroGun2", "heroGun3"]);
+      default:
+        return pick(["heroBomb0", "heroBomb1", "heroBomb2"]);
     }
   }
 
@@ -2585,14 +3805,27 @@ export class Game {
     }
     ctx.fillStyle = sky;
     ctx.fillRect(0, 0, VIEW_W, VIEW_H);
-    if (this.level.theme === "karakuri") {
-      // Indoor sprite-mode backdrop: beams + pillars silhouettes.
-      ctx.fillStyle = "rgba(40,28,16,0.85)";
-      ctx.fillRect(0, 0, VIEW_W, 40);
-      const span = 330;
-      const off = -((this.camX * 0.72) % span);
-      for (let x = off - span; x < VIEW_W + span; x += span) {
-        ctx.fillRect(x + 30, 30, 32, GROUND_Y - 30);
+    if (this.level.theme === "karakuri" || this.level.theme === "tenshu") {
+      // Indoor sprite-mode backdrop: pixel wall panels (wood + lattice
+      // window for the karakuri mansion, shoji for the tenshu) tiled at
+      // parallax, veiled so decor/terrain/actors stay in front.
+      const tile = 248;
+      const off = -(((this.camX * 0.5) % tile) + tile) % tile;
+      this.drawPixelTiles(
+        this.level.theme === "karakuri" ? "bgKarakuri" : "bgTenshu",
+        off - tile, 0, VIEW_W + tile * 2, GROUND_Y + 40, tile, tile,
+      );
+      ctx.fillStyle = this.level.theme === "karakuri"
+        ? "rgba(46,32,18,0.42)" : "rgba(242,231,205,0.34)";
+      ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+      if (this.level.theme === "karakuri") {
+        ctx.fillStyle = "rgba(40,28,16,0.85)";
+        ctx.fillRect(0, 0, VIEW_W, 40);
+        const span = 330;
+        const poff = -((this.camX * 0.72) % span);
+        for (let x = poff - span; x < VIEW_W + span; x += span) {
+          ctx.fillRect(x + 30, 30, 32, GROUND_Y - 30);
+        }
       }
       this.dimBackgroundVeil();
       return;
@@ -2616,24 +3849,25 @@ export class Game {
     // Mountain ridges
     this.ridge(0.16, 330, 120, "#7d9bb8");
     this.ridge(0.34, 386, 92, "#5d7f63");
-    // Distant castle town silhouette layer
-    if (this.atlasReady) {
+    // Distant castle layer: pixel-art keep from the terrain sheet.
+    {
       const cx = 640 - (this.camX * 0.45) % 1500;
-      this.drawSprite("castle", cx, GROUND_Y - 6, 118, false, 0.5);
-      this.drawSprite("castle", cx + 1500, GROUND_Y - 6, 118, false, 0.5);
+      this.drawPixelH("bgCastle", cx, GROUND_Y - 6, 150, false, 0.88);
+      this.drawPixelH("bgCastle", cx + 1500, GROUND_Y - 6, 150, false, 0.88);
     }
     this.dimBackgroundVeil();
   }
 
   /** Castle stages only: lay a thin deep-indigo veil over the parallax
    *  background (sky, clouds, ridges, distant keep / shoji walls) so it
-   *  recedes ~17% darker. Everything drawn afterwards — backdrop walls,
-   *  decor (andon, kakejiku, yoroi…), terrain, actors — keeps its exact
-   *  original brightness. */
+   *  recedes darker (alpha 0.17 on stages 3/4, 0.32 on stage 5).
+   *  Everything drawn afterwards — backdrop walls, decor (andon,
+   *  kakejiku, yoroi…), terrain, actors — keeps its exact original
+   *  brightness. */
   private dimBackgroundVeil() {
     if (!this.level.dimBackground) return;
     const ctx = this.ctx;
-    ctx.fillStyle = "rgba(18,26,48,0.17)";
+    ctx.fillStyle = `rgba(18,26,48,${this.level.dimBackgroundAlpha ?? 0.17})`;
     ctx.fillRect(0, 0, VIEW_W, VIEW_H);
   }
 
@@ -2652,6 +3886,46 @@ export class Game {
     ctx.fill();
   }
 
+  /**
+   * Top-edge segments of a ground/stone solid not covered by another
+   * solid resting on it (stacked tile, crate, roof...). Grass is drawn
+   * only there, so lower layers of a stack stay bare.
+   */
+  private exposedTopSegments(s: Solid): [number, number][] {
+    let segments: [number, number][] = [[s.x, s.x + s.w]];
+    for (const o of this.solids()) {
+      if (o === s) continue;
+      const bottom = o.y + o.h;
+      // One-way platforms / roofs sit on their top surface, not their
+      // underside, so they don't cover the ground below them.
+      if (o.oneWay) continue;
+      if (s.slope) {
+        // Grass on a slope is covered only by something resting on
+        // the surface (crate / block whose underside meets the
+        // surface line over the overlap), not by the ground the
+        // slope sits on or a continuing slope beside it.
+        if (o.slope) continue;
+        const coverL = Math.max(o.x, s.x);
+        const coverR = Math.min(o.x + o.w, s.x + s.w);
+        if (coverR <= coverL) continue;
+        const surfMid = slopeSurfaceY(s, (coverL + coverR) / 2);
+        if (Math.abs(bottom - surfMid) > 10) continue;
+      } else if (Math.abs(bottom - s.y) > 3) continue;
+      const coverL = Math.max(o.x, s.x);
+      const coverR = Math.min(o.x + o.w, s.x + s.w);
+      if (coverR <= coverL) continue;
+      const next: [number, number][] = [];
+      for (const [a, b] of segments) {
+        if (coverR <= a || coverL >= b) { next.push([a, b]); continue; }
+        if (coverL > a) next.push([a, coverL]);
+        if (coverR < b) next.push([coverR, b]);
+      }
+      segments = next;
+      if (segments.length === 0) break;
+    }
+    return segments;
+  }
+
   private drawWorld() {
     const ctx = this.ctx;
     const viewL = this.camX - 80;
@@ -2660,17 +3934,17 @@ export class Game {
     const canvasMode = this.graphicsMode === "canvas";
     const nowSec = performance.now() / 1000;
 
-    // Goal castle backdrop (not in the bamboo grove)
+    // Goal castle backdrop (not in the bamboo grove / indoors)
     if (this.level.theme !== "bamboo" && this.level.theme !== "tenshu" &&
-        this.level.theme !== "karakuri" && this.level.goalKind !== "gate") {
+        this.level.theme !== "karakuri") {
       const gx0 = this.level.goalX + 4 * TILE;
       const gy = this.level.goalY;
       if (canvasMode) {
         drawCastle(ctx, gx0, gy, 215);
         drawCastle(ctx, gx0 + 2.6 * TILE, gy, 172);
       } else {
-        this.drawSprite("castle", gx0, gy, 210);
-        this.drawSprite("castle", gx0 + 2.3 * TILE, gy, 170);
+        this.drawPixelH("bgCastle", gx0, gy, 238);
+        this.drawPixelH("bgCastle", gx0 + 2.6 * TILE, gy, 190);
       }
     }
 
@@ -2679,7 +3953,15 @@ export class Game {
     // front. The walkable roof slab sits directly on each wall's top edge.
     for (const w of this.level.backdropWalls) {
       if (w.x + w.w < viewL || w.x > viewR) continue;
-      drawWallCanvas(ctx, w.x, w.y, w.w, w.h, true);
+      if (canvasMode) {
+        drawWallCanvas(ctx, w.x, w.y, w.w, w.h, true);
+      } else {
+        // Pixel white-plaster tile (with its loophole window) repeated at
+        // 96px, veiled pale so it stays a backdrop layer.
+        this.drawPixelTiles("tileWall", w.x, w.y, w.w, w.h, 96, 96);
+        ctx.fillStyle = "rgba(244,238,224,0.28)";
+        ctx.fillRect(w.x, w.y, w.w, w.h);
+      }
     }
 
     // Decor behind terrain actors
@@ -2687,49 +3969,90 @@ export class Game {
       if (d.x < viewL || d.x > viewR) continue;
       if (canvasMode) {
         drawDecorCanvas(ctx, d.name, d.x, d.y, d.h, d.flip ?? false, nowSec + d.x * 0.01);
-      } else if (["bamboo", "yagura", "andon", "shokudai", "kakejiku", "katanakake",
-        "yoroi", "byobu", "bundai", "bonsai", "chaki", "hibachi", "fusuma", "gear"].includes(d.name)) {
-        // Canvas-only props, drawn the same way in sprite mode.
-        drawDecorCanvas(ctx, d.name, d.x, d.y, d.h, d.flip ?? false, nowSec + d.x * 0.01);
+      } else if (PIXEL_DECOR[d.name]) {
+        // Phase-animated pixel props: torch flames and nobori banners
+        // cycle their 3 redrawn phases; the karakuri gear cluster
+        // oscillates slowly on its base.
+        let frame = PIXEL_DECOR[d.name] ?? d.name;
+        if (d.name === "torch")
+          frame = `torch${Math.floor(nowSec * 7 + d.x * 0.13) % 3}`;
+        else if (d.name === "flag" || d.name === "nobori")
+          frame = `nobori${Math.floor(nowSec * 2.2 + d.x * 0.017) % 3}`;
+        else if (d.name === "gear") {
+          const r = this.pixel("gear");
+          if (r) this.drawPixel("gear", d.x, d.y, d.h / r.feet, d.flip, 1,
+            undefined, Math.sin(nowSec * 0.9 + d.x * 0.01) * 0.07);
+          continue;
+        }
+        this.drawPixelH(frame, d.x, d.y, d.h, d.flip);
       } else {
-        const flick = d.flicker ? 1 + Math.sin(performance.now() / 90 + d.x) * 0.05 : 1;
-        this.drawSprite(d.name, d.x, d.y, d.h * flick, d.flip);
+        // Canvas-only props (interior furniture, yagura, bonfire, rotating
+        // gears...), drawn the same way in sprite mode.
+        drawDecorCanvas(ctx, d.name, d.x, d.y, d.h, d.flip ?? false, nowSec + d.x * 0.01);
       }
     }
 
-    // Solids
+    // Solids (smashed crates are simply gone for the rest of the run)
     for (const s of this.level.solids) {
       if (s.x + s.w < viewL || s.x > viewR) continue;
+      const crateState = this.crateBySolid.get(s);
+      if (crateState?.state === "broken") continue;
       if (canvasMode) {
-        if ((s.kind === "ground" || s.kind === "stone") && this.level.theme === "tenshu" && s.y >= GROUND_Y - 4)
+        if (s.slope)
+          drawGroundCanvas(ctx, s, this.camX, VIEW_W, nowSec, this.exposedTopSegments(s));
+        else if ((s.kind === "ground" || s.kind === "stone") && this.level.theme === "tenshu" && s.y >= GROUND_Y - 4)
           drawTatamiCanvas(ctx, s.x, s.y, s.w, s.h);
         else if ((s.kind === "ground" || s.kind === "stone") && this.level.theme === "karakuri")
           drawWoodFloorCanvas(ctx, s.x, s.y, s.w, s.h);
-        else if (s.kind === "ground" || s.kind === "stone") drawGroundCanvas(ctx, s, this.camX, VIEW_W, nowSec);
+        else if (s.kind === "ground" || s.kind === "stone")
+          drawGroundCanvas(ctx, s, this.camX, VIEW_W, nowSec, this.exposedTopSegments(s));
         else if (s.kind === "roof") drawRoofCanvas(ctx, s.x, s.y, s.w, s.h);
-        else if (s.kind === "crate") drawCrateCanvas(ctx, s.x, s.y, s.w, s.h);
+        else if (s.kind === "crate" || s.kind === "trapCrate") {
+          const lit = crateState?.trap && crateState.fuse >= 0;
+          const jx = lit ? (Math.random() - 0.5) * 3 : 0;
+          drawCrateCanvas(ctx, s.x + jx, s.y, s.w, s.h);
+          if (crateState?.trap)
+            drawTrapCrateOverlay(ctx, s.x + jx, s.y, s.w, s.h,
+              lit ? Math.max(0, crateState.fuse / crateState.fuseTotal) : null, nowSec);
+        }
         else if (s.kind === "barrel") drawBarrelCanvas(ctx, s.x, s.y, s.w, s.h);
         else if (s.kind === "platform") drawPlatformCanvas(ctx, s.x, s.y, s.w, s.style);
+        ctx.globalAlpha = 1;
         continue;
       }
-      // Roofs use the canvas tile drawing in both modes (like the yagura),
-      // so the roof reads as 瓦 resting on the white backdrop wall.
-      if (s.kind === "roof") drawRoofCanvas(ctx, s.x, s.y, s.w, s.h);
-      else if ((s.kind === "ground" || s.kind === "stone") && this.level.theme === "karakuri")
-        drawWoodFloorCanvas(ctx, s.x, s.y, s.w, s.h);
-      else if (s.kind === "ground" || s.kind === "stone") this.drawTiles(s);
+      if (s.slope) {
+        // No pixel-art slope tile: slopes use the canvas drawing in
+        // both modes (grass band follows the surface line).
+        drawGroundCanvas(ctx, s, this.camX, VIEW_W, nowSec, this.exposedTopSegments(s));
+      } else if (s.kind === "roof") {
+        // Pixel roof tiles, source-cropped to the slab's thin height so
+        // the 瓦 rows keep their scale on the white backdrop wall.
+        this.drawPixelTiles("tileRoof", s.x, s.y, s.w, s.h, TILE, s.h, Math.min(1, s.h / TILE + 0.25));
+      } else if ((s.kind === "ground" || s.kind === "stone") && this.level.theme === "karakuri") {
+        this.drawPixelTiles("tileWood", s.x, s.y, s.w, s.h);
+      } else if ((s.kind === "ground" || s.kind === "stone") &&
+          this.level.theme === "tenshu" && s.y >= GROUND_Y - 4) {
+        // Tatami mats: 96x48 repeats with their cloth borders.
+        this.drawPixelTiles("tileTatami", s.x, s.y, s.w, s.h, 96, TILE);
+      } else if (s.kind === "ground" || s.kind === "stone") this.drawTiles(s);
       else if (s.kind === "platform" && s.style === "bridge") drawPlatformCanvas(ctx, s.x, s.y, s.w, s.style);
       // Front-facing crate: drawn exactly at the solid's size so its flat
       // bottom edge sits flush on the ground / crate below.
-      else if (s.kind === "crate") this.drawSprite("crate", s.x + s.w / 2, s.y + s.h, s.h);
-      else if (s.kind === "barrel") this.drawSprite("barrel", s.x + s.w / 2, s.y + s.h, s.h + 4);
-      else if (s.kind === "platform") {
-        const n = Math.max(1, Math.round(s.w / 92));
-        for (let i = 0; i < n; i++)
-          this.drawSprite("platform", s.x + (i + 0.5) * (s.w / n), s.y + 26, 30);
-        ctx.fillStyle = "rgba(90,58,32,0.9)";
-        ctx.fillRect(s.x, s.y, s.w, 5);
+      else if (s.kind === "crate" || s.kind === "trapCrate") {
+        this.drawPixelRect("crate", s.x, s.y, s.w, s.h);
+        if (crateState?.trap)
+          drawTrapCrateOverlay(ctx, s.x, s.y, s.w, s.h,
+            crateState.fuse >= 0
+              ? Math.max(0, crateState.fuse / crateState.fuseTotal) : null, nowSec);
       }
+      else if (s.kind === "barrel") this.drawPixelH("barrel", s.x + s.w / 2, s.y + s.h, s.h + 4);
+      else if (s.kind === "platform") {
+        // Wooden platform: top strip of the wood tile plus a dark edge.
+        this.drawPixelTiles("tileWood", s.x, s.y, s.w, 26, 96, 26, 0.45);
+        ctx.fillStyle = "rgba(70,44,22,0.95)";
+        ctx.fillRect(s.x, s.y + 24, s.w, 4);
+      }
+      ctx.globalAlpha = 1;
     }
 
     // Hazards
@@ -2741,15 +4064,16 @@ export class Game {
         continue;
       }
       if (h.kind === "water") {
-        const n = Math.ceil(h.w / TILE);
-        for (let i = 0; i < n; i++)
-          this.drawSprite("water", h.x + (i + 0.5) * TILE, h.y + TILE, TILE + 6);
-        ctx.fillStyle = "rgba(64,150,210,0.45)";
-        ctx.fillRect(h.x, h.y + 4, h.w, h.h);
+        // Pixel water: 3 phase slices of the redrawn strip cycle the
+        // surface sparkle; the source is cropped to its top half so the
+        // foam line keeps its scale in the shallow hazard rect.
+        const phase = Math.floor(nowSec * 2.4) % 3;
+        this.drawPixelTiles(`water${phase}`, h.x, h.y, h.w, h.h, 128, h.h, 0.5);
       } else {
+        // Flat pixel spike strip repeated along the hazard.
         const n = Math.ceil(h.w / 56);
         for (let i = 0; i < n; i++)
-          this.drawSprite("spikes", h.x + (i + 0.5) * 56, h.y + h.h + 4, 44);
+          this.drawPixelRect("spikes", h.x + i * 56, h.y + h.h - 24, 56, 24);
       }
     }
 
@@ -2759,10 +4083,59 @@ export class Game {
       if (d.state === "gone") continue;
       const shakeX = d.state === "shaking"
         ? (Math.random() - 0.5) * 5 * (1 - Math.max(0, d.t) / 0.55) : 0;
-      drawDynPlatformCanvas(
-        ctx, d.x + shakeX, d.y, d.def.w, d.def.kind,
-        d.state === "ghost" ? "ghost" : d.state, nowSec,
-      );
+      if (canvasMode || !this.pixelReady) {
+        drawDynPlatformCanvas(
+          ctx, d.x + shakeX, d.y, d.def.w, d.def.kind,
+          d.state === "ghost" ? "ghost" : d.state, nowSec,
+        );
+      } else if (d.def.kind === "falling") {
+        // Pixel plank: normal / shaking / tilted-while-falling phases.
+        const frame = d.state === "falling" ? "platFallTilt"
+          : d.state === "shaking" ? "platFallShake" : "platFall";
+        const ph = d.state === "falling" ? 26 : 20;
+        this.drawPixelRect(frame, d.x + shakeX, d.y - 2, d.def.w, ph,
+          d.state === "ghost" ? 0.32 : 1);
+      } else {
+        // Pixel moving platform with its suspension ropes; the frame is
+        // scaled to the platform width and anchored by the plank.
+        const r = this.pixel("platMove");
+        const ph = r ? d.def.w * (r.h / r.w) : 120;
+        this.drawPixelRect("platMove", d.x + shakeX, d.y + 16 - ph, d.def.w, ph,
+          d.state === "ghost" ? 0.32 : 1);
+      }
+    }
+
+    // Spike traps: pop-up stakes (plate + stakes) and falling spikes
+    // (with a floor shadow telegraph while hanging / shaking / falling)
+    for (const s of this.popSpikes) {
+      if (s.def.x + 48 < viewL || s.def.x > viewR) continue;
+      drawPopSpikeCanvas(ctx, s.def.x, s.def.y, s.def.dir, s.ext01, s.warning);
+    }
+    for (const d of this.dropSpikes) {
+      if (d.x < viewL || d.x > viewR) continue;
+      if (d.state !== "stuck") {
+        // Shadow on the first floor below the spike
+        let floorY = Infinity;
+        for (const sol of this.solids()) {
+          if (d.x < sol.x - 4 || d.x > sol.x + sol.w + 4) continue;
+          const surf = sol.slope
+            ? slopeSurfaceY(sol, Math.max(sol.x, Math.min(sol.x + sol.w, d.x)))
+            : sol.y;
+          if (surf > d.y + 61) floorY = Math.min(floorY, surf);
+        }
+        if (floorY !== Infinity && floorY < VIEW_H + 40) {
+          const closeness = Math.max(0, Math.min(1, 1 - (floorY - (d.y + 61)) / 320));
+          ctx.save();
+          ctx.globalAlpha = 0.14 + closeness * 0.3;
+          ctx.fillStyle = "#1a1208";
+          ctx.beginPath();
+          ctx.ellipse(d.x, floorY - 3, 13 + closeness * 13, 4.5 + closeness * 3, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+      const jx = d.state === "shaking" ? (Math.random() - 0.5) * 4 : 0;
+      drawDropSpikeCanvas(ctx, d.x + jx, d.y, d.state, nowSec);
     }
 
     // Ground flame patches (spread along the floor, then burn out;
@@ -2776,12 +4149,15 @@ export class Game {
       ctx.globalAlpha = 0.35 * fade;
       ctx.fillStyle = "#e67e22";
       ctx.beginPath();
-      ctx.ellipse(f.x - f.spreadL + burnW / 2, f.y - 3, Math.max(1, burnW / 2), 9, 0, 0, Math.PI * 2);
+      ctx.ellipse(f.x - f.spreadL + burnW / 2,
+        (f.slopeSolid ? slopeSurfaceY(f.slopeSolid, f.x) : f.y) - 3,
+        Math.max(1, burnW / 2), 9, 0, 0, Math.PI * 2);
       ctx.fill();
       ctx.globalAlpha = fade;
       const n = Math.max(2, Math.floor(burnW / 26));
       for (let i = 0; i <= n; i++) {
         const fx = f.x - f.spreadL + (burnW * i) / n;
+        const baseY = f.slopeSolid ? slopeSurfaceY(f.slopeSolid, fx) : f.y;
         const fh = 0.75 + Math.sin(nowSec * 13 + fx * 0.14) * 0.3;
         // Layered flame tongues
         for (const [color, w, hgt] of [
@@ -2791,9 +4167,9 @@ export class Game {
         ] as const) {
           ctx.fillStyle = color;
           ctx.beginPath();
-          ctx.moveTo(fx - w, f.y);
-          ctx.quadraticCurveTo(fx - w * 0.6, f.y - hgt * fh * 0.55, fx + Math.sin(nowSec * 9 + fx) * 3, f.y - hgt * fh);
-          ctx.quadraticCurveTo(fx + w * 0.6, f.y - hgt * fh * 0.55, fx + w, f.y);
+          ctx.moveTo(fx - w, baseY);
+          ctx.quadraticCurveTo(fx - w * 0.6, baseY - hgt * fh * 0.55, fx + Math.sin(nowSec * 9 + fx) * 3, baseY - hgt * fh);
+          ctx.quadraticCurveTo(fx + w * 0.6, baseY - hgt * fh * 0.55, fx + w, baseY);
           ctx.closePath();
           ctx.fill();
         }
@@ -2801,25 +4177,26 @@ export class Game {
       ctx.restore();
     }
 
-    // Goal marker: gate with blinking doorway (karakuri) or the flag.
+    // Items (bobbing gently once settled; dropped ones blink
+    // before they despawn)
+    for (const item of this.items) {
+      if (item.x + item.w < viewL || item.x > viewR) continue;
+      if (!item.placed && item.t > ITEM_DESPAWN_SEC - 3 &&
+          Math.sin(nowSec * 14) > 0.2) continue;
+      const bob = item.grounded ? Math.sin(nowSec * 3.2 + item.x * 0.05) * 2.4 : 0;
+      drawItemCanvas(ctx, item.kind,
+        item.x + item.w / 2, item.y + item.h / 2 + bob, nowSec + item.x * 0.01);
+    }
+
+    // Goal marker: the same gate with a blinking golden doorway on every
+    // stage. Karakuri's gate opens only once all enemies fall; elsewhere
+    // it stands open and glowing from the start.
     const gx = this.level.goalX;
     const gy = this.level.goalY;
     if (this.level.goalKind === "gate") {
       drawGoalGateCanvas(ctx, gx, gy, this.goalOpenT, nowSec, this.remainingEnemies());
     } else {
-    ctx.fillStyle = "rgba(192,57,43,0.9)";
-    ctx.fillRect(gx, gy - 150, 4, 150);
-    ctx.beginPath();
-    ctx.moveTo(gx + 4, gy - 150);
-    ctx.lineTo(gx + 52, gy - 134);
-    ctx.lineTo(gx + 4, gy - 118);
-    ctx.closePath();
-    ctx.fillStyle = "#c0392b";
-    ctx.fill();
-    ctx.fillStyle = "#1e3a5f";
-    ctx.font = "bold 20px 'Hiragino Mincho ProN', 'Yu Mincho', serif";
-    ctx.textAlign = "center";
-    ctx.fillText("ゴール", gx + 26, gy - 162);
+      drawGoalGateCanvas(ctx, gx, gy, 1, nowSec, 0);
     }
 
     // Arena gates (closed during the boss fight)
@@ -2908,31 +4285,17 @@ export class Game {
   }
 
   private drawTiles(s: Solid) {
-    // Tiles are seamless textures (grass cap shares the dirt/stone pattern
-    // phase below it). Alternate mirror flips break up the repeat period
-    // while keeping every edge continuous with its neighbour.
-    const cols = Math.ceil(s.w / TILE);
+    // Pixel terrain tiles per row: grass cap over dirt for ground, stone
+    // blocks for stone (grass-capped only outdoors). Alternate mirror
+    // flips in drawPixelTiles break up the repeat period.
     const rows = Math.ceil(s.h / TILE);
-    const ctx = this.ctx;
-    for (let i = 0; i < cols; i++) {
-      for (let j = 0; j < rows; j++) {
-        const x = s.x + i * TILE;
-        const y = s.y + j * TILE;
-        if (x + TILE < this.camX - 60 || x > this.camX + VIEW_W + 60) continue;
-        const name = s.kind === "stone"
-          ? (j === 0 && s.cap !== false ? "stoneGrass" : "stone")
-          : (j === 0 ? "grass" : "dirtPlain");
-        const r = this.sprite(name);
-        if (!r || !this.atlasReady) continue;
-        const flipX = (Math.floor(x / TILE) % 2 + 2) % 2 === 1;
-        const flipY = j > 0 && j % 2 === 1;
-        ctx.save();
-        ctx.translate(x + TILE / 2, y + TILE / 2);
-        ctx.scale(flipX ? -1 : 1, flipY ? -1 : 1);
-        // +1px overlap hides hairline gaps when the canvas is scaled.
-        ctx.drawImage(this.atlas, r.x, r.y, r.w, r.h, -TILE / 2 - 0.5, -TILE / 2 - 0.5, TILE + 1, TILE + 1);
-        ctx.restore();
-      }
+    const outdoor = this.level.theme === "town" || this.level.theme === "bamboo";
+    for (let j = 0; j < rows; j++) {
+      const y = s.y + j * TILE;
+      const name = s.kind === "stone"
+        ? (j === 0 && s.cap !== false && outdoor ? "tileGrass" : "tileStone")
+        : (j === 0 && s.cap !== false ? "tileGrass" : "tileDirt");
+      this.drawPixelTiles(name, s.x, y, s.w, Math.min(TILE, s.y + s.h - y));
     }
   }
 
@@ -3096,14 +4459,15 @@ export class Game {
     const spec = ENEMY_TYPES[e.kind];
     this.drawTelegraph(e);
 
-    if (e.kind === "kite") {
-      // Canvas-drawn in both modes (no sprite-sheet equivalent).
+    if (e.kind === "kite" && this.graphicsMode === "canvas") {
       drawKiteNinjaCanvas(ctx, {
         cx, bottom, dir: e.dir, state: e.state, animT: e.animT,
         vx: e.vx, vy: e.vy, flash: e.flash > 0,
         time: performance.now() / 1000,
         charge: e.chargeT > 0 ? 1 - e.chargeT / ENEMY_TYPES.kite.windup : 0,
       });
+    } else if (e.kind === "kite") {
+      this.drawKiteSprite(e, cx, bottom);
     } else if (this.graphicsMode === "canvas") {
       drawEnemyCanvas(ctx, {
         cx, bottom, dir: e.dir, state: e.state, stateT: e.t,
@@ -3137,88 +4501,130 @@ export class Game {
     }
   }
 
-  /** Sprite-mode fallback: ashigaru sprite + drawn weapon / ninja tint. */
+  /**
+   * Pixel-art frame for an enemy kind/state. Frame sets follow the
+   * template sheet: ashigaru/spear walk 8, ninja run 8, bow/gun walk 4,
+   * plus windup / strike phases / recover / stun per kind. `e.t` counts
+   * down inside a state, so strike progress is 1 - t / duration.
+   */
+  private enemyFrame(e: Enemy): string {
+    const moving = Math.abs(e.vx) > 8;
+    const cycle = (frames: string[], fps: number) =>
+      frames[Math.floor(e.animT * fps) % frames.length] ?? frames[0] ?? "ashWindup";
+    const walk8 = (prefix: string) =>
+      cycle(Array.from({ length: 8 }, (_, i) => `${prefix}${i}`),
+        5 + Math.abs(e.vx) / 16);
+    const strikeSeq = (frames: string[], dur: number) =>
+      frames[Math.min(frames.length - 1,
+        Math.max(0, Math.floor((1 - e.t / dur) * frames.length)))] ?? frames[0] ?? "ashWindup";
+    const recoverEarly = e.state === "recover" &&
+      e.t > ENEMY_TYPES[e.kind].recover - 0.3;
+    switch (e.kind) {
+      case "spear":
+        if (e.state === "dead" || e.state === "stun") return "spearStun";
+        if (e.state === "strike")
+          return strikeSeq(["spearThrust0", "spearThrust1", "spearThrust2"], 0.3);
+        if (recoverEarly) return "spearRecover";
+        if (e.state === "windup") return "spearWindup";
+        return moving ? walk8("spearWalk") : "spearWalk0";
+      case "bow":
+        if (e.state === "dead" || e.state === "stun") return "bowStun";
+        if (e.state === "strike") return "bowLoose";
+        if (e.state === "windup")
+          return e.t > ENEMY_TYPES.bow.windup / 2 ? "bowAim0" : "bowAim1";
+        return moving
+          ? cycle(["bowWalk0", "bowWalk1", "bowWalk2", "bowWalk3"], 4 + Math.abs(e.vx) / 22)
+          : "bowWalk0";
+      case "gun":
+        if (e.state === "dead" || e.state === "stun") return "gunReload";
+        if (e.state === "strike") return "gunFire";
+        if (e.state === "windup")
+          return e.t > ENEMY_TYPES.gun.windup / 2 ? "gunAim" : "gunAim1";
+        if (e.state === "recover" && e.t > ENEMY_TYPES.gun.recover - 1.3)
+          return "gunReload";
+        return moving
+          ? cycle(["gunWalk0", "gunWalk1", "gunWalk2", "gunWalk3"], 4 + Math.abs(e.vx) / 22)
+          : "gunWalk0";
+      case "ninja":
+        if (e.state === "dead" || e.state === "stun") return "ninjaStun";
+        if (e.state === "strike") return "ninjaThrow";
+        if (e.state === "windup") return "ninjaWindup";
+        if (e.state === "leap" || !e.grounded)
+          return e.vy < -60 ? "ninjaLeap0" : "ninjaLeap1";
+        return cycle(Array.from({ length: 8 }, (_, i) => `ninjaRun${i}`),
+          moving ? 8 + Math.abs(e.vx) / 18 : 4);
+      default: // ashigaru
+        if (e.state === "dead") return "ashDead";
+        if (e.state === "stun") return "ashStun";
+        if (e.state === "strike")
+          return strikeSeq(["ashSlash0", "ashSlash1", "ashSlash2"], 0.22);
+        if (recoverEarly) return "ashRecover";
+        if (e.state === "windup") return "ashWindup";
+        return moving ? walk8("ashWalk") : "ashWindup";
+    }
+  }
+
+  /** 素材版 enemy: pixel-art frame per kind, flash/windup tints, fall on death. */
   private drawEnemySprite(e: Enemy, cx: number, bottom: number) {
     const ctx = this.ctx;
-    const spec = ENEMY_TYPES[e.kind];
+    const scale = PIXEL_SCALE[e.kind as keyof typeof PIXEL_SCALE] ?? PIXEL_SCALE.ashigaru;
     if (e.state === "dead") {
       const alpha = Math.max(0, 1 - e.t / 0.9);
       if (alpha <= 0) return;
+      if (e.kind === "ashigaru") {
+        // The redraw has a lying defeated pose: no rotation needed.
+        this.drawPixel("ashDead", cx, bottom, scale, e.dir < 0, alpha,
+          "rgba(120,30,30,0.45)");
+        return;
+      }
       ctx.save();
       ctx.translate(cx, bottom);
       ctx.rotate((e.dir > 0 ? 1 : -1) * Math.min(1, e.t * 3) * 1.35);
       ctx.translate(-cx, -bottom);
-      this.drawSprite("ashWalk", cx, bottom, spec.h, e.dir < 0, alpha, "rgba(120,30,30,0.55)");
+      this.drawPixel(this.enemyFrame(e), cx, bottom, scale, e.dir < 0, alpha, "rgba(120,30,30,0.55)");
       ctx.restore();
       return;
     }
-    const moving = Math.abs(e.vx) > 8;
-    const walkFps = 5 + Math.abs(e.vx) / 16;
-    const walkFrame = Math.floor(e.animT * walkFps) % 4;
-    const attacking = e.state === "windup" || e.state === "strike" || e.state === "recover";
-    const name = attacking ? "ashAtk" : moving ? `ashWalk${walkFrame}` : "ashWalk0";
-    const bob = moving && !attacking && walkFrame % 2 === 1 ? 1.5 : 0;
     const windupShake = e.state === "windup" ? (Math.random() - 0.5) * 3 : 0;
-    const kindTint = e.kind === "ninja" ? "rgba(24,28,52,0.62)"
-      : e.kind === "spear" ? "rgba(36,64,107,0.4)"
-      : e.kind === "bow" ? "rgba(46,107,70,0.4)"
-      : e.kind === "gun" ? "rgba(150,60,40,0.42)" : undefined;
     const tint = e.flash > 0 ? "rgba(255,255,255,0.85)"
-      : e.state === "windup" ? "rgba(255,90,60,0.35)" : kindTint;
-    const drawH = attacking ? spec.h * 0.96 : spec.h;
-    this.drawSprite(name, cx + windupShake, bottom - bob, drawH, e.dir < 0, 1, tint);
+      : e.state === "windup" ? "rgba(255,90,60,0.30)"
+      : e.state === "stun" ? "rgba(160,170,200,0.35)" : undefined;
+    this.drawPixel(this.enemyFrame(e), cx + windupShake, bottom, scale, e.dir < 0, 1, tint);
+  }
 
-    // Weapon overlay so each kind reads at a glance in sprite mode too.
-    const hy = e.y + 34;
-    ctx.save();
-    ctx.translate(cx, hy);
-    ctx.scale(e.dir, 1);
-    ctx.lineCap = "round";
-    if (e.kind === "spear") {
-      const ext = e.state === "strike" ? 46 : e.state === "windup" ? -16 : 8;
-      ctx.strokeStyle = "#8a5f30"; ctx.lineWidth = 4.5;
-      ctx.beginPath(); ctx.moveTo(-38 + ext, 10); ctx.lineTo(96 + ext, -6); ctx.stroke();
-      ctx.fillStyle = "#dfe7ee";
+  /**
+   * 素材版 kite ninja: whole pixel frame (kite + hanging ninja) from the
+   * template sheet, 4 flight phases plus 2 fire-charge phases, swaying
+   * and tilting with travel like the canvas version. The charge glow
+   * stays as the telegraph on top of the frame's own flame.
+   */
+  private drawKiteSprite(e: Enemy, cx: number, bottom: number) {
+    const ctx = this.ctx;
+    const time = performance.now() / 1000;
+    const charge = e.chargeT > 0 ? 1 - e.chargeT / ENEMY_TYPES.kite.windup : 0;
+    const sway = Math.sin(time * 2.1 + cx * 0.01) * 3;
+    const tilt = Math.max(-0.16, Math.min(0.16, e.vx * 0.0007)) + Math.sin(time * 1.7) * 0.03;
+    const frame = charge > 0
+      ? (charge < 0.55 ? "kiteCharge0" : "kiteCharge1")
+      : `kiteFly${Math.floor(e.animT * 3) % 4}`;
+    this.drawPixel(frame, cx + sway, bottom, PIXEL_SCALE.kite, e.dir < 0, 1,
+      e.flash > 0 ? "rgba(255,255,255,0.85)" : undefined,
+      e.dir < 0 ? -tilt : tilt);
+    // Fireball charging in the front hand (telegraph glow)
+    if (charge > 0) {
+      const fx = cx + sway + e.dir * 26;
+      const fy = bottom - 30;
+      const r = 4 + charge * 9;
+      const glow = ctx.createRadialGradient(fx, fy, 2, fx, fy, r * 2.6);
+      glow.addColorStop(0, "rgba(255,200,100,0.8)");
+      glow.addColorStop(1, "rgba(255,120,40,0)");
+      ctx.fillStyle = glow;
+      ctx.fillRect(fx - r * 2.6, fy - r * 2.6, r * 5.2, r * 5.2);
+      ctx.fillStyle = "rgba(253,224,130,0.95)";
       ctx.beginPath();
-      ctx.moveTo(118 + ext, -8); ctx.lineTo(94 + ext, -13); ctx.lineTo(96 + ext, 0);
-      ctx.closePath(); ctx.fill();
-    } else if (e.kind === "bow") {
-      const pull = e.state === "windup" ? 14 : 2;
-      ctx.strokeStyle = "#6d4a26"; ctx.lineWidth = 4;
-      ctx.beginPath();
-      ctx.moveTo(24, -52);
-      ctx.quadraticCurveTo(40, 0, 24, 52);
-      ctx.stroke();
-      ctx.strokeStyle = "rgba(240,240,230,0.9)"; ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.moveTo(24, -52); ctx.lineTo(24 - pull, 0); ctx.lineTo(24, 52);
-      ctx.stroke();
-      if (e.state === "windup") {
-        ctx.strokeStyle = "#8a5f30"; ctx.lineWidth = 3;
-        ctx.beginPath(); ctx.moveTo(24 - pull, 0); ctx.lineTo(58, -2); ctx.stroke();
-      }
-    } else if (e.kind === "gun") {
-      const aim = e.dir > 0 ? e.aimAngle : Math.PI - e.aimAngle;
-      ctx.rotate(e.state === "windup" || e.state === "strike" ? aim : 0.5);
-      ctx.strokeStyle = "#5d4023"; ctx.lineWidth = 7;
-      ctx.beginPath(); ctx.moveTo(-16, 4); ctx.lineTo(14, 0); ctx.stroke();
-      ctx.strokeStyle = "#3c3f45"; ctx.lineWidth = 4.5;
-      ctx.beginPath(); ctx.moveTo(8, 0); ctx.lineTo(58, 0); ctx.stroke();
-    } else if (e.kind === "ninja") {
-      // Mask band + red scarf tail
-      ctx.fillStyle = "#1c2138";
-      ctx.fillRect(-13, -52, 26, 15);
-      ctx.strokeStyle = "#c0392b"; ctx.lineWidth = 5;
-      ctx.beginPath();
-      ctx.moveTo(-10, -34);
-      ctx.quadraticCurveTo(-26, -28 + Math.sin(performance.now() / 130) * 4, -36, -18);
-      ctx.stroke();
-      if (e.state === "windup") {
-        ctx.fillStyle = "#cfd8e2";
-        ctx.beginPath(); ctx.arc(26, -8, 7, 0, Math.PI * 2); ctx.fill();
-      }
+      ctx.arc(fx, fy, r * 0.42, 0, Math.PI * 2);
+      ctx.fill();
     }
-    ctx.restore();
   }
 
   private drawPlayer() {
@@ -3234,8 +4640,8 @@ export class Game {
       drawPlayerCanvas(ctx, {
         cx, bottom: bottom + 2, dir: p.dir, anim: p.anim, animT: p.animT,
         vx: p.vx, vy: p.vy, attackStage: p.attackStage, attackT: p.attackT,
-        attackDur: p.attackStage >= 0 ? (WEAPONS[p.weapon].combo[p.attackStage]?.dur ?? 0.3) : 0.3,
-        weapon: p.weapon,
+        attackDur: p.attackStage >= 0 ? (this.combo()[p.attackStage]?.dur ?? 0.3) : 0.3,
+        weapon: p.weapon, powerLevel: this.powerLevel,
         hurt: p.hurtT > 0.12, dead: p.dead, deadT: p.deadT,
         alpha, time: performance.now() / 1000,
       });
@@ -3243,102 +4649,35 @@ export class Game {
     }
 
     if (p.attackStage >= 0 && !p.dead) {
-      const dur = WEAPONS[p.weapon].combo[p.attackStage]?.dur ?? 0.3;
-      if (this.heroReady) {
-        // The new sheet has no attack row: lean-in hero pose as the base,
-        // with the existing slash effect / weapon overlays on top.
-        const pose = !p.grounded
-          ? this.heroFrame()
-          : p.weapon === "katana"
-            ? { name: ["run2", "run5", "skid5"][p.attackStage] ?? "run2", scaleMul: 1 }
-            : { name: "idle1", scaleMul: 1 };
-        this.drawHeroSprite(pose.name, cx + p.dir * 4, bottom + 2, pose.scaleMul, p.dir < 0, alpha);
-        if (p.weapon === "katana") this.drawKatanaBlade(cx, bottom, alpha);
-      } else {
-        // Fallback until the hero sheet loads: old catalog attack sprites.
-        const frames = ["atk0", "atk1", "atk2", "atk3"];
-        const stageFrame = [1, 2, 3][p.attackStage] ?? 1;
-        const frame = p.attackT < dur * 0.3 ? 0 : stageFrame;
-        const name = frames[frame] ?? "atk1";
-        const h = frame === 0 ? 90 : 97;
-        this.drawSprite(name, cx + p.dir * 12, bottom + 2, h, p.dir < 0, alpha);
-      }
-      if (p.weapon !== "katana") {
-        this.drawWeaponOverlay(cx, p.y, p.dir, alpha);
-        return;
-      }
-      // Slash arc effect overlay
-      if (p.attackT >= 0.05 && p.attackT < dur * 0.85) {
-        const fxName = p.attackStage === 1 ? "slashFx2" : "slashFx";
-        const fxH = p.attackStage === 2 ? 118 : 92;
+      // Pixel attack poses already include the weapon (katana slash arcs,
+      // spear thrust, gun aim, bomb throw); only the gun muzzle flash is
+      // drawn over the top.
+      const dur = this.combo()[p.attackStage]?.dur ?? 0.3;
+      const q = Math.min(1, p.attackT / Math.max(0.01, dur));
+      const frame = this.heroAttackFrame(q);
+      // Slight forward punch-in at the strike moment.
+      const punch = 1 + Math.sin(Math.min(1, q * 1.6) * Math.PI) * 0.05;
+      this.drawPixel(frame, cx + p.dir * 4, bottom + 2, PIXEL_SCALE.hero * punch, p.dir < 0, alpha);
+      if (p.weapon === "gun" && q >= 0.34 && q < 0.62) {
+        // Muzzle of the new gun frames: ~52px ahead of the anchor, ~42px
+        // above the feet.
+        const mx = cx + p.dir * 58;
+        const my = bottom - 42;
         ctx.save();
-        ctx.translate(cx + p.dir * 52, p.y + p.h * 0.45);
-        if (p.dir < 0) ctx.scale(-1, 1);
-        ctx.rotate(p.attackStage === 1 ? 2.6 : 0.5);
-        ctx.globalAlpha = 0.85 * alpha;
-        const r = this.sprite(fxName);
-        if (r && this.atlasReady) {
-          const w = r.w * (fxH / r.h);
-          ctx.drawImage(this.atlas, r.x, r.y, r.w, r.h, -w / 2, -fxH / 2, w, fxH);
-        }
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = "rgba(255,214,110,0.95)";
+        ctx.beginPath(); ctx.arc(mx, my, 15, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = "rgba(255,250,230,0.98)";
+        ctx.beginPath(); ctx.arc(mx, my, 7, 0, Math.PI * 2); ctx.fill();
         ctx.restore();
       }
       return;
     }
 
     const tint = p.hurtT > 0.2 ? "rgba(255,80,60,0.45)" : undefined;
-    if (this.heroReady) {
-      const frame = this.heroFrame();
-      this.drawHeroSprite(frame.name, cx, bottom + 2, frame.scaleMul, p.dir < 0, alpha, tint);
-    } else {
-      // Fallback until the hero sheet loads: previous player sprites.
-      const anim = ANIM[p.anim] ?? ANIM.idle;
-      if (!anim) return;
-      const idx = p.dead
-        ? Math.min(anim.frames.length - 1, Math.floor(p.animT * anim.fps))
-        : Math.floor(p.animT * anim.fps) % anim.frames.length;
-      const name = anim.frames[idx] ?? "idle0";
-      const h = p.anim === "down" ? 88 : 92;
-      this.drawSprite(name, cx, bottom + 2, h, p.dir < 0, alpha, tint);
-    }
+    // The 4 idle frames carry the breathing motion; no extra bob.
+    this.drawPixel(this.heroFrame(), cx, bottom + 2, PIXEL_SCALE.hero, p.dir < 0, alpha, tint);
     if (p.weapon !== "katana" && !p.dead) this.drawWeaponOverlay(cx, p.y, p.dir, alpha);
-  }
-
-  /** Drawn katana blade sweeping over the hero pose during a combo. */
-  private drawKatanaBlade(cx: number, bottom: number, alpha: number) {
-    const p = this.p;
-    const ctx = this.ctx;
-    const dur = WEAPONS.katana.combo[p.attackStage]?.dur ?? 0.3;
-    const q = Math.min(1, p.attackT / Math.max(0.01, dur));
-    const ease = 1 - Math.pow(1 - q, 2.2);
-    // Stage 1 sweeps back up; stages 0/2 chop down-forward.
-    const ang = p.attackStage === 1 ? 0.55 - 2.9 * ease : -2.25 + 2.75 * ease;
-    ctx.save();
-    ctx.globalAlpha = alpha;
-    ctx.translate(cx + p.dir * 12, bottom - 46);
-    ctx.scale(p.dir, 1);
-    ctx.rotate(ang);
-    ctx.lineCap = "round";
-    // Handle + guard
-    ctx.strokeStyle = "#2c2f34";
-    ctx.lineWidth = 4.5;
-    ctx.beginPath(); ctx.moveTo(-11, 0); ctx.lineTo(1, 0); ctx.stroke();
-    ctx.fillStyle = "#c9a227";
-    ctx.fillRect(0, -4.5, 3.5, 9);
-    // Blade
-    ctx.fillStyle = "#e8eef4";
-    ctx.beginPath();
-    ctx.moveTo(3.5, -2.6);
-    ctx.lineTo(50, -1.4);
-    ctx.lineTo(58, 0.6);
-    ctx.lineTo(50, 2.2);
-    ctx.lineTo(3.5, 2.6);
-    ctx.closePath();
-    ctx.fill();
-    ctx.strokeStyle = "rgba(38,48,63,0.55)";
-    ctx.lineWidth = 1;
-    ctx.stroke();
-    ctx.restore();
   }
 
   /** Sprite-mode weapon overlay (spear / gun / bomb drawn over the sprite). */
@@ -3347,7 +4686,7 @@ export class Game {
     const ctx = this.ctx;
     const attacking = p.attackStage >= 0;
     const q = attacking
-      ? Math.min(1, p.attackT / Math.max(0.01, WEAPONS[p.weapon].combo[p.attackStage]?.dur ?? 0.4))
+      ? Math.min(1, p.attackT / Math.max(0.01, this.combo()[p.attackStage]?.dur ?? 0.4))
       : 0;
     ctx.save();
     ctx.globalAlpha = alpha;
@@ -3531,52 +4870,24 @@ export class Game {
       ctx.setLineDash([]);
       ctx.restore();
     }
-    if (b.kind === "hanzo") {
-      // Canvas-drawn in both modes (no sprite-sheet equivalent).
-      drawHanzoCanvas(ctx, {
-        cx, bottom, dir: b.dir, state: b.state, stateT: b.t,
-        animT: b.animT, vx: b.vx, flash: b.flash > 0,
-        phase2: b.phase2, time: performance.now() / 1000,
-        attackStep: b.attackStep,
-      });
-    } else if (this.graphicsMode === "canvas") {
-      drawBossCanvas(ctx, {
-        cx, bottom, dir: b.dir, state: b.state, stateT: b.t,
-        animT: b.animT, vx: b.vx, flash: b.flash > 0,
-        phase2: b.phase2, time: performance.now() / 1000,
-        attackStep: b.attackStep,
-      });
+    if (this.graphicsMode === "canvas") {
+      if (b.kind === "hanzo") {
+        drawHanzoCanvas(ctx, {
+          cx, bottom, dir: b.dir, state: b.state, stateT: b.t,
+          animT: b.animT, vx: b.vx, flash: b.flash > 0,
+          phase2: b.phase2, time: performance.now() / 1000,
+          attackStep: b.attackStep,
+        });
+      } else {
+        drawBossCanvas(ctx, {
+          cx, bottom, dir: b.dir, state: b.state, stateT: b.t,
+          animT: b.animT, vx: b.vx, flash: b.flash > 0,
+          phase2: b.phase2, time: performance.now() / 1000,
+          attackStep: b.attackStep,
+        });
+      }
     } else {
-      // Sprite fallback: enlarged ashigaru + golden crescent kabuto overlay.
-      const alpha = b.state === "dead" ? Math.max(0, 1 - b.t / 1.4) : 1;
-      ctx.save();
-      if (b.state === "dead") {
-        const k = Math.min(1, b.t * 1.6);
-        ctx.translate(cx, bottom);
-        ctx.rotate(1.42 * k * k);
-        ctx.translate(-cx, -bottom);
-      }
-      this.drawSprite(
-        b.state === "windup" || b.state === "strike" ? "ashAtk" : "ashWalk0",
-        cx, bottom, 122, b.dir < 0, alpha,
-        b.flash > 0 ? "rgba(255,255,255,0.85)" : "rgba(90,40,110,0.45)",
-      );
-      ctx.restore();
-      if (b.state !== "dead") {
-        ctx.save();
-        ctx.translate(cx + b.dir * 4, b.y + 8);
-        ctx.scale(b.dir, 1);
-        ctx.fillStyle = "#d4a017";
-        ctx.beginPath();
-        ctx.arc(0, 0, 19, Math.PI * 0.72, Math.PI * 1.72);
-        ctx.arc(7, -4, 15, Math.PI * 1.62, Math.PI * 0.8, true);
-        ctx.closePath();
-        ctx.fill();
-        ctx.strokeStyle = OUTLINE_DARK;
-        ctx.lineWidth = 2;
-        ctx.stroke();
-        ctx.restore();
-      }
+      this.drawBossSprite(b, cx, bottom);
     }
     if (b.state === "windup" || b.state === "dashWindup" || b.state === "rainWindup" ||
         b.state === "chainWindup" || b.state === "fireWindup" || b.state === "leapWindup") {
@@ -3588,6 +4899,94 @@ export class Game {
       ctx.strokeText("!", cx, b.y - 26);
       ctx.fillText("!", cx, b.y - 26);
     }
+  }
+
+  /**
+   * 素材版 boss: pixel frame per attack pattern from the template sheet.
+   * Hanzo chain/fire keep the previous sheet's frames (the redraw turned
+   * those rows into an armoured figure); the daimyo's stun likewise keeps
+   * the previous recoiling pose. Death: daimyo uses the lying frame,
+   * Hanzo topples with the stun frame.
+   */
+  private drawBossSprite(b: Boss, cx: number, bottom: number) {
+    const ctx = this.ctx;
+    const hanzo = b.kind === "hanzo";
+    const scale = hanzo ? PIXEL_SCALE.hanzo : PIXEL_SCALE.daimyo;
+    const cycle = (frames: string[], fps: number) =>
+      frames[Math.floor(b.animT * fps) % frames.length] ?? frames[0] ?? "daimyoIdle";
+    let frame: string;
+    if (hanzo) {
+      switch (b.state) {
+        case "leap":
+          // Rising tucked, then kunai scatter phases while falling.
+          frame = b.vy < -80 ? "hanzoLeap1"
+            : cycle(["hanzoKunai1", "hanzoKunai2"], 5);
+          break;
+        case "leapWindup": frame = "hanzoLeapWindup"; break;
+        case "chainWindup": case "chain": frame = "hanzoChain"; break;
+        case "fireWindup": case "rainWindup": frame = "hanzoFire"; break;
+        case "windup": frame = "hanzoLeapWindup"; break;
+        case "strike": frame = "hanzoKunai0"; break;
+        case "stun": case "dead": frame = "hanzoStun"; break;
+        case "chase":
+          frame = Math.abs(b.vx) > 24
+            ? cycle(["hanzoMove0", "hanzoMove1", "hanzoMove2", "hanzoMove3"], 7)
+            : "hanzoIdle";
+          break;
+        default: frame = !b.grounded ? "hanzoLeap1" : "hanzoIdle";
+      }
+    } else {
+      switch (b.state) {
+        case "intro":
+          frame = cycle(["daimyoAura0", "daimyoAura1", "daimyoAura2"], 4);
+          break;
+        case "windup": frame = "daimyoWindup"; break;
+        case "strike":
+          frame = ["daimyoSlash0", "daimyoSlash1", "daimyoSlash2"][b.attackStep % 3]
+            ?? "daimyoSlash0";
+          break;
+        case "dashWindup": frame = "daimyoDashWindup"; break;
+        case "dash": frame = "daimyoDash"; break;
+        case "rainWindup":
+          frame = cycle(["daimyoAura0", "daimyoAura1", "daimyoAura2"], 5);
+          break;
+        case "summon": frame = "daimyoSummon"; break;
+        case "stun": frame = "daimyoHurt"; break;
+        case "dead": frame = "daimyoDead"; break;
+        case "chase":
+          frame = Math.abs(b.vx) > 130 ? "daimyoDash"
+            : Math.abs(b.vx) > 24
+              ? cycle(["daimyoMove0", "daimyoMove1", "daimyoMove2", "daimyoMove3"], 6)
+              : "daimyoIdle";
+          break;
+        default: frame = "daimyoIdle";
+      }
+    }
+    const windupShake = b.state.endsWith("Windup") ? (Math.random() - 0.5) * 3.4 : 0;
+    const tint = b.flash > 0 ? "rgba(255,255,255,0.85)"
+      : b.state.endsWith("Windup") ? "rgba(255,90,60,0.28)"
+      : b.phase2 ? "rgba(220,60,40,0.16)" : undefined;
+    if (b.state === "dead") {
+      const alpha = Math.max(0, 1 - b.t / 1.4);
+      if (alpha <= 0) return;
+      if (!hanzo) {
+        this.drawPixel(frame, cx, bottom, scale, b.dir < 0, alpha,
+          "rgba(120,30,30,0.4)");
+        return;
+      }
+      ctx.save();
+      ctx.translate(cx, bottom);
+      ctx.rotate(1.42 * Math.min(1, b.t * 1.6) ** 2 * (b.dir > 0 ? 1 : -1));
+      ctx.translate(-cx, -bottom);
+      this.drawPixel(frame, cx, bottom, scale, b.dir < 0, alpha,
+        "rgba(120,30,30,0.45)");
+      ctx.restore();
+      return;
+    }
+    // Idle/chase breathing bob so the stance frames stay alive.
+    const bob = (b.state === "idle" || b.state === "intro" || b.state === "chase") && b.grounded
+      ? Math.sin(b.animT * 2.6) * 1.6 : 0;
+    this.drawPixel(frame, cx + windupShake, bottom + bob, scale, b.dir < 0, 1, tint);
   }
 
   /** Boss HP bar + intro name banner (screen space). */

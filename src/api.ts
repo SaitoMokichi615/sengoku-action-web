@@ -1,8 +1,9 @@
 // Standalone-edition persistence: the same async API the UI used against
 // the Muse Space server actions, backed by localStorage instead, so the
 // game runs from any static host (GitHub Pages) or a local file with no
-// server. Records, stage unlocks, custom stages, volume / BGM volume /
-// mute and the graphics mode all live under one storage key.
+// server. Records, stage unlocks, the koban wallet, custom stages,
+// volume / BGM volume / mute and the graphics mode all live under one
+// storage key.
 //
 // Validation mirrors the server actions (name length, map width, cell
 // kinds, time/kill ranges, locked stages refuse clear records), and
@@ -10,10 +11,20 @@
 // can never break the game. If localStorage itself is unavailable
 // (private browsing, quota), state is kept in memory for the session.
 
-import type { CellKind, Theme } from "./stages";
+import {
+  emptyLayers, layerOfKind,
+  type CellKind, type LayerCells, type LayerId, type Theme,
+} from "./stages";
 
 export type StageId = "stage1" | "stage2" | "stage3" | "stage4" | "stage5";
 const STAGE_IDS: StageId[] = ["stage1", "stage2", "stage3", "stage4", "stage5"];
+
+/** Mirrors the Space client's ApiResponse helper (typed action result). */
+export type ApiResponse<T, K extends keyof T> = T[K] extends (
+  ...args: never[]
+) => Promise<infer R>
+  ? R
+  : never;
 
 export interface StageRecord {
   bestTimeMs: number | null;
@@ -28,6 +39,8 @@ export interface GameState {
   clearCount: number;
   volume: number;
   bgmVolume: number;
+  /** Koban wallet carried across stages / restarts (weapon power). */
+  koban: number;
   muted: boolean;
   graphicsMode: "sprite" | "canvas";
   stages: Record<StageId, StageRecord>;
@@ -42,7 +55,7 @@ export interface CustomStageRow {
   name: string;
   theme: Theme;
   widthTiles: number;
-  cells: Record<string, CellKind>;
+  cells: LayerCells;
   bestTimeMs: number | null;
   bestKills: number;
   clearCount: number;
@@ -53,7 +66,7 @@ interface CustomInput {
   name: string;
   theme: Theme;
   widthTiles: number;
-  cells: Record<string, CellKind>;
+  cells: LayerCells;
 }
 
 interface StoredData {
@@ -67,6 +80,8 @@ interface StoredData {
   castleGrandfathered: boolean;
   volume: number;
   bgmVolume: number;
+  /** Koban wallet; added after dataVersion 2, defaults to 0 when absent. */
+  koban: number;
   muted: boolean;
   graphicsMode: "sprite" | "canvas";
   stages: Record<StageId, StageRecord>;
@@ -77,13 +92,23 @@ interface StoredData {
 const STORAGE_KEY = "sengoku-action-web-state-v1";
 
 const CELL_KINDS: readonly string[] = [
-  "ground", "stone", "roof", "wall", "crate", "barrel", "platform", "bridge",
+  "ground", "groundBare", "stone", "stoneBare", "roof", "wall", "crate",
+  "trapCrate", "barrel", "platform", "bridge",
   "spikes", "water", "fence", "bamboo", "pine", "sakura", "torch", "flag",
   "ashigaru", "spear", "bow", "gun", "ninja", "kite", "start", "goal",
+  "dango", "onigiri", "koban",
   "andon", "kakejiku", "yoroi", "gear", "falling", "movingH", "movingV",
+  "nobori", "bonfire", "lantern", "chest", "yagura", "shokudai",
+  "katanakake", "byobu", "bundai", "bonsai", "chaki", "hibachi", "fusuma",
+  "dropSpike", "spikeUp", "spikeDown", "spikeLeft", "spikeRight",
+  "slopeGroundGentleR", "slopeGroundGentleL", "slopeGround45R", "slopeGround45L",
+  "slopeGroundSteepR", "slopeGroundSteepL", "slopeStoneGentleR", "slopeStoneGentleL",
+  "slopeStone45R", "slopeStone45L", "slopeStoneSteepR", "slopeStoneSteepL",
 ];
-const THEMES: readonly string[] = ["town", "bamboo", "castle", "karakuri"];
+const THEMES: readonly string[] = ["town", "bamboo", "castle", "karakuri", "tenshu"];
 const CELL_KEY_RE = /^\d{1,3},\d{1,2}$/;
+const LAYERS: LayerId[] = ["background", "terrain", "enemy", "item"];
+const MAX_CELLS = 9000;
 
 function emptyRecord(): StageRecord {
   return { bestTimeMs: null, bestKills: 0, clearCount: 0 };
@@ -95,6 +120,7 @@ function defaultData(): StoredData {
     castleGrandfathered: false,
     volume: 0.7,
     bgmVolume: 0.5,
+    koban: 0,
     muted: false,
     graphicsMode: "canvas",
     stages: {
@@ -131,16 +157,49 @@ function sanitizeRecord(raw: unknown): StageRecord {
   };
 }
 
-function sanitizeCells(raw: unknown): Record<string, CellKind> {
-  const out: Record<string, CellKind> = {};
+/**
+ * Editor layers: background / terrain / enemy / item, one item per layer
+ * per square. Legacy saves stored a flat { "x,y": kind } map; those are
+ * distributed into layers by kind on load, so custom stages saved by
+ * older versions of this standalone edition keep loading. Unknown kinds
+ * and malformed keys are dropped.
+ */
+function sanitizeCells(raw: unknown): LayerCells {
+  const out = emptyLayers();
   if (typeof raw !== "object" || raw === null) return out;
-  for (const [key, kind] of Object.entries(raw as Record<string, unknown>)) {
-    if (Object.keys(out).length >= 6000) break;
-    if (CELL_KEY_RE.test(key) && typeof kind === "string" && CELL_KINDS.includes(kind)) {
-      out[key] = kind as CellKind;
+  const obj = raw as Record<string, unknown>;
+  let count = 0;
+  const put = (layer: LayerId, key: string, kind: unknown) => {
+    if (count >= MAX_CELLS) return;
+    if (CELL_KEY_RE.test(key) && typeof kind === "string"
+      && CELL_KINDS.includes(kind)) {
+      out[layer][key] = kind as CellKind;
+      count += 1;
+    }
+  };
+  const layered = LAYERS.some(
+    (k) => obj[k] && typeof obj[k] === "object",
+  );
+  if (!layered) {
+    for (const [key, kind] of Object.entries(obj)) {
+      if (typeof kind === "string" && CELL_KINDS.includes(kind)) {
+        put(layerOfKind(kind as CellKind), key, kind);
+      }
+    }
+    return out;
+  }
+  for (const layer of LAYERS) {
+    const cells = obj[layer];
+    if (!cells || typeof cells !== "object") continue;
+    for (const [key, kind] of Object.entries(cells as Record<string, unknown>)) {
+      put(layer, key, kind);
     }
   }
   return out;
+}
+
+function cellCount(cells: LayerCells): number {
+  return LAYERS.reduce((n, layer) => n + Object.keys(cells[layer]).length, 0);
 }
 
 function sanitizeCustomStage(raw: unknown): CustomStageRow | null {
@@ -171,6 +230,7 @@ function sanitize(raw: unknown): StoredData {
   const r = raw as Record<string, unknown>;
   data.volume = clamp01(r.volume, data.volume);
   data.bgmVolume = clamp01(r.bgmVolume, data.bgmVolume);
+  data.koban = Math.min(99999, nonNegInt(r.koban));
   data.muted = r.muted === true;
   data.graphicsMode = r.graphicsMode === "sprite" ? "sprite" : "canvas";
   if (typeof r.stages === "object" && r.stages !== null) {
@@ -271,6 +331,7 @@ function toState(data: StoredData): GameState {
     clearCount: data.stages.stage1.clearCount,
     volume: data.volume,
     bgmVolume: data.bgmVolume,
+    koban: data.koban,
     muted: data.muted,
     graphicsMode: data.graphicsMode,
     stages: data.stages,
@@ -305,7 +366,7 @@ function checkCustomInput(input: CustomInput): CustomInput {
     || input.widthTiles < 36 || input.widthTiles > 140) {
     throw new Error("マップ幅が不正です");
   }
-  if (Object.keys(input.cells).length > 6000) {
+  if (cellCount(input.cells) > MAX_CELLS) {
     throw new Error("配置できるマスの上限を超えています");
   }
   return { ...input, name, cells: sanitizeCells(input.cells) };
@@ -327,6 +388,16 @@ export const api = {
     const isBestTime = applyClear(data.stages[args.stageId], args.timeMs, args.kills);
     persist();
     return { ...toState(data), isBestTime };
+  },
+
+  async saveKoban(args: { koban: number }): Promise<{ koban: number }> {
+    if (!Number.isInteger(args.koban) || args.koban < 0 || args.koban > 99999) {
+      throw new Error("小判の数が不正です");
+    }
+    const data = load();
+    data.koban = args.koban;
+    persist();
+    return { koban: args.koban };
   },
 
   async saveGraphicsMode(args: {

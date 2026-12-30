@@ -2,8 +2,10 @@
 // No image assets: every character, prop and terrain pattern is drawn with
 // vector shapes, gradients and deterministic world-space patterns, so the
 // ground texture continues seamlessly across tiles and the crate sits flush
-// on the ground. The sprite mode keeps using atlas.png; game logic, physics
-// and AI are shared between modes — only this drawing layer differs.
+// on the ground. The sprite mode （素材版） uses the pixel-art atlas
+// (pixel-atlas.png) and falls back to these canvas drawings for elements
+// with no pixel equivalent; game logic, physics and AI are shared between
+// modes — only this drawing layer differs.
 
 type Ctx = CanvasRenderingContext2D;
 
@@ -306,15 +308,32 @@ export function drawCastle(ctx: Ctx, cx: number, bottom: number, h: number, alph
 export interface SolidShape {
   x: number; y: number; w: number; h: number; kind: string;
   cap?: boolean; style?: string;
+  /** Slope surface offsets from y at the left / right edges. */
+  slope?: { left: number; right: number };
 }
 
-export function drawGroundCanvas(ctx: Ctx, s: SolidShape, camX: number, viewW: number, time: number) {
+export function drawGroundCanvas(
+  ctx: Ctx, s: SolidShape, camX: number, viewW: number, time: number,
+  // Exposed top-edge segments [x0, x1] (world px) that may carry grass.
+  // Segments covered by another solid sitting on this one are excluded,
+  // so stacked lower tiles never show grass. Undefined = whole top.
+  capSegments?: [number, number][],
+) {
   const x0 = Math.max(s.x, camX - 40);
   const x1 = Math.min(s.x + s.w, camX + viewW + 40);
   if (x1 <= x0) return;
   ctx.save();
   ctx.beginPath();
-  ctx.rect(s.x, s.y, s.w, s.h);
+  if (s.slope) {
+    // Slope body: below the surface line, down to the bottom edge.
+    ctx.moveTo(s.x, s.y + s.slope.left);
+    ctx.lineTo(s.x + s.w, s.y + s.slope.right);
+    ctx.lineTo(s.x + s.w, s.y + s.h);
+    ctx.lineTo(s.x, s.y + s.h);
+    ctx.closePath();
+  } else {
+    ctx.rect(s.x, s.y, s.w, s.h);
+  }
   ctx.clip();
 
   if (s.kind === "stone") {
@@ -409,9 +428,62 @@ export function drawGroundCanvas(ctx: Ctx, s: SolidShape, camX: number, viewW: n
   }
 
   // Grass cap (both dirt and stone tops): scalloped edge + swaying blades.
-  // Castle stonework opts out with cap: false.
-  if (s.cap !== false) {
+  // Castle stonework opts out with cap: false. Only the exposed segments
+  // of the top edge get grass — never under a tile stacked on top.
+  const segments = (capSegments ?? [[s.x, s.x + s.w]])
+    .map(([a, b]) => [Math.max(a, x0), Math.min(b, x1)] as [number, number])
+    .filter(([a, b]) => b > a);
+  if (s.cap !== false && s.slope) {
+    // Grass band following the slope surface: a strip hanging 13px
+    // below the surface line, scalloped lower edge, blades along it.
+    // Only on exposed segments (not under a crate / block resting on
+    // the slope), same rule as flat tops.
+    const surfY = (x: number) =>
+      s.y + s.slope!.left + (s.slope!.right - s.slope!.left) * ((x - s.x) / s.w);
+    for (const [segX0, segX1] of segments) {
+      const gg = ctx.createLinearGradient(0, Math.min(surfY(segX0), surfY(segX1)), 0,
+        Math.max(surfY(segX0), surfY(segX1)) + 16);
+      gg.addColorStop(0, "#69b455");
+      gg.addColorStop(1, "#47853a");
+      ctx.fillStyle = gg;
+      ctx.beginPath();
+      ctx.moveTo(segX0, surfY(segX0));
+      ctx.lineTo(segX1, surfY(segX1));
+      ctx.lineTo(segX1, surfY(segX1) + 11);
+      ctx.lineTo(segX0, surfY(segX0) + 11);
+      ctx.closePath();
+      ctx.fill();
+      for (let x = Math.floor(segX0 / 16) * 16; x <= segX1; x += 16) {
+        const r = 7 + hash(x / 16, 3) * 4;
+        ellipse(ctx, x + 8, surfY(x + 8) + 10, r, 6);
+        ctx.fill();
+      }
+      ctx.strokeStyle = "#7cc465";
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(segX0, surfY(segX0) + 1);
+      ctx.lineTo(segX1, surfY(segX1) + 1);
+      ctx.stroke();
+      ctx.lineCap = "round";
+      for (let x = Math.floor(segX0 / 11) * 11; x <= segX1; x += 11) {
+        const h1 = hash(x / 11, 21);
+        if (h1 < 0.25) continue;
+        const sway = Math.sin(time * 2.2 + x * 0.05) * 2.4;
+        const bh = 7 + h1 * 8;
+        const by = surfY(x + 3) + 3;
+        ctx.strokeStyle = h1 > 0.7 ? "#5da34b" : "#4c8f3e";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(x + 3, by);
+        ctx.quadraticCurveTo(x + 3 + sway * 0.4, by - bh * 0.6, x + 3 + sway, by - bh);
+        ctx.stroke();
+      }
+    }
+  } else if (s.cap !== false) {
   const capH = 15;
+  for (const [segX0, segX1] of segments) {
+  const x0 = segX0;
+  const x1 = segX1;
   const gg = ctx.createLinearGradient(0, s.y, 0, s.y + capH + 6);
   gg.addColorStop(0, "#69b455");
   gg.addColorStop(1, "#47853a");
@@ -444,10 +516,20 @@ export function drawGroundCanvas(ctx: Ctx, s: SolidShape, camX: number, viewW: n
     }
   }
   }
+  }
   ctx.restore();
-  // Crisp top edge line
-  ctx.fillStyle = s.cap === false ? "rgba(52,60,72,0.85)" : "rgba(46,94,38,0.8)";
-  ctx.fillRect(s.x, s.y, s.w, 2);
+  // Crisp top edge line (along the surface for slopes)
+  if (s.slope) {
+    ctx.strokeStyle = s.cap === false ? "rgba(52,60,72,0.85)" : "rgba(46,94,38,0.8)";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(s.x, s.y + s.slope.left);
+    ctx.lineTo(s.x + s.w, s.y + s.slope.right);
+    ctx.stroke();
+  } else {
+    ctx.fillStyle = s.cap === false ? "rgba(52,60,72,0.85)" : "rgba(46,94,38,0.8)";
+    ctx.fillRect(s.x, s.y, s.w, 2);
+  }
 }
 
 // Tiled roof slab (瓦屋根): walkable flat top, rows of curved tiles below,
@@ -637,6 +719,203 @@ export function drawCrateCanvas(ctx: Ctx, x: number, y: number, w: number, h: nu
   ctx.fillStyle = "#4a4238";
   for (const [nx, ny] of [[7, 7], [w - 7, 7], [7, h - 7], [w - 7, h - 7]] as const) {
     ellipse(ctx, nx, ny, 2, 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+/**
+ * Trap-crate markings drawn over a normal crate: red X, a powder keg
+ * band and a fuse cord on top. fuse01 = null while unlit; once lit it
+ * counts 1 -> 0 and the crate flashes faster as the blast nears.
+ */
+export function drawTrapCrateOverlay(
+  ctx: Ctx, x: number, y: number, w: number, h: number,
+  fuse01: number | null, time: number,
+) {
+  ctx.save();
+  ctx.translate(x, y);
+  if (fuse01 !== null) {
+    const flash = Math.sin(time * (26 + (1 - fuse01) * 40)) > 0;
+    if (flash) {
+      ctx.fillStyle = "rgba(255,70,40,0.4)";
+      ctx.fillRect(1, 1, w - 2, h - 2);
+    }
+  }
+  // Red X across the face
+  ctx.strokeStyle = "#c0392b";
+  ctx.lineWidth = 6;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(9, 9); ctx.lineTo(w - 9, h - 9);
+  ctx.moveTo(w - 9, 9); ctx.lineTo(9, h - 9);
+  ctx.stroke();
+  ctx.strokeStyle = "rgba(255,220,190,0.85)";
+  ctx.lineWidth = 1.8;
+  ctx.beginPath();
+  ctx.moveTo(9, 9); ctx.lineTo(w - 9, h - 9);
+  ctx.moveTo(w - 9, 9); ctx.lineTo(9, h - 9);
+  ctx.stroke();
+  // Iron band + rivets (powder keg feel)
+  ctx.fillStyle = "#4c4f55";
+  ctx.fillRect(1, h / 2 - 4, w - 2, 8);
+  ctx.fillStyle = "#d9dee6";
+  for (const rx of [8, w / 2, w - 8]) {
+    ellipse(ctx, rx, h / 2, 2.2, 2.2);
+    ctx.fill();
+  }
+  // Fuse cord curling out of the top, spark at the tip once lit
+  ctx.strokeStyle = "#e8dcc0";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(w / 2, 2);
+  ctx.quadraticCurveTo(w / 2 + 9, -8, w / 2 + 16, -5);
+  ctx.stroke();
+  if (fuse01 !== null) {
+    const sx = w / 2 + 16, sy = -5;
+    const r = 4.5 + Math.sin(time * 42) * 1.8;
+    ctx.fillStyle = "#ffd75e";
+    ctx.beginPath();
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * Math.PI * 2 + time * 9;
+      const rr2 = i % 2 === 0 ? r * 1.9 : r * 0.8;
+      const px = sx + Math.cos(a) * rr2;
+      const py = sy + Math.sin(a) * rr2;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = "#fff6e0";
+    ellipse(ctx, sx, sy, 2.6, 2.6);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+/**
+ * Falling spike （落下とげ）: an iron stake with barbs. cx = centre,
+ * top = top edge. state: hanging / shaking (telegraph) / falling /
+ * stuck (embedded) / raising (winched back up). The chain is drawn
+ * in every state except falling, when it has slipped its catch.
+ */
+export function drawDropSpikeCanvas(
+  ctx: Ctx, cx: number, top: number, state: string, time: number, alpha = 1,
+) {
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.translate(cx, top);
+  if (state !== "falling") {
+    // Chain up out of frame. While stuck / raising the spike is far
+    // below its hanging spot, so the chain runs the whole way up to
+    // the ceiling winch; the wooden bracket only shows at the top.
+    const atTop = state === "hanging" || state === "shaking";
+    ctx.strokeStyle = "#4c4f55";
+    ctx.lineWidth = 3.4;
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath();
+    ctx.moveTo(0, atTop ? -170 : -640);
+    ctx.lineTo(0, 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    if (atTop) {
+      ctx.fillStyle = "#5d4023";
+      ctx.fillRect(-17, -6, 34, 8);
+      ctx.strokeStyle = OUTLINE;
+      ctx.lineWidth = 1.8;
+      ctx.strokeRect(-17, -6, 34, 8);
+    }
+  }
+  const wobble = state === "shaking" ? Math.sin(time * 46) * 0.05 : 0;
+  ctx.rotate(wobble);
+  // Iron head block
+  const g = ctx.createLinearGradient(-15, 0, 15, 0);
+  g.addColorStop(0, "#5a6068");
+  g.addColorStop(0.5, "#9aa2ac");
+  g.addColorStop(1, "#4c5258");
+  ctx.fillStyle = g;
+  rr(ctx, -15, 0, 30, 17, 3);
+  ctx.fill();
+  ctx.strokeStyle = OUTLINE;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.fillStyle = "#c0392b";
+  ctx.fillRect(-15, 11, 30, 5);
+  // Main stake + side barbs
+  const stake = (ox: number, len: number, wid: number) => {
+    const sg = ctx.createLinearGradient(ox - wid, 0, ox + wid, 0);
+    sg.addColorStop(0, "#6d747c");
+    sg.addColorStop(0.5, "#dfe7ee");
+    sg.addColorStop(1, "#596068");
+    poly(ctx, [[ox - wid, 15], [ox, 15 + len], [ox + wid, 15]], "#c8d2dc");
+    ctx.fillStyle = sg;
+    ctx.beginPath();
+    ctx.moveTo(ox - wid, 15); ctx.lineTo(ox, 15 + len); ctx.lineTo(ox + wid, 15);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = OUTLINE;
+    ctx.lineWidth = 1.7;
+    ctx.stroke();
+  };
+  stake(-10, 30, 4.6);
+  stake(10, 30, 4.6);
+  stake(0, 46, 7);
+  // Rivets
+  ctx.fillStyle = "#2e3238";
+  for (const rx of [-9, 0, 9]) {
+    ellipse(ctx, rx, 6, 2, 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+/**
+ * Pop-up stakes （出現棘）: iron plate anchored in a 48x48 cell at
+ * (x, y), three stakes thrusting out in `dir`. ext01 0 = fully hidden
+ * (only the plate + slots show), 1 = fully extended (40px).
+ */
+export function drawPopSpikeCanvas(
+  ctx: Ctx, x: number, y: number, dir: "up" | "down" | "left" | "right",
+  ext01: number, warning: boolean,
+) {
+  ctx.save();
+  ctx.translate(x + 24, y + 24);
+  const ang = dir === "up" ? 0 : dir === "right" ? Math.PI / 2
+    : dir === "down" ? Math.PI : -Math.PI / 2;
+  ctx.rotate(ang);
+  // Local frame: stakes thrust toward -y from the plate at y=+16..24.
+  const ext = Math.max(0, Math.min(1, ext01)) * 40;
+  for (const ox of [-15, 0, 15]) {
+    if (ext <= 0.5) break;
+    const sg = ctx.createLinearGradient(ox - 5, 0, ox + 5, 0);
+    sg.addColorStop(0, "#6d747c");
+    sg.addColorStop(0.5, "#e6eef6");
+    sg.addColorStop(1, "#596068");
+    ctx.fillStyle = sg;
+    ctx.beginPath();
+    ctx.moveTo(ox - 5, 18);
+    ctx.lineTo(ox, 18 - ext);
+    ctx.lineTo(ox + 5, 18);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = OUTLINE;
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+  }
+  // Anchor plate with slots + rivets; rim glows while warning.
+  const g = ctx.createLinearGradient(0, 12, 0, 26);
+  g.addColorStop(0, "#7a6a4c");
+  g.addColorStop(1, "#4c3f2a");
+  ctx.fillStyle = g;
+  rr(ctx, -24, 13, 48, 12, 3);
+  ctx.fill();
+  ctx.strokeStyle = warning ? "#ff5a3c" : OUTLINE;
+  ctx.lineWidth = warning ? 3 : 2;
+  ctx.stroke();
+  ctx.fillStyle = "#241c10";
+  for (const ox of [-15, 0, 15]) ctx.fillRect(ox - 5.5, 14.5, 11, 3.4);
+  ctx.fillStyle = "#d9c9a3";
+  for (const rx of [-20, 20]) {
+    ellipse(ctx, rx, 20, 2.2, 2.2);
     ctx.fill();
   }
   ctx.restore();
@@ -2097,6 +2376,8 @@ export interface PlayerPose {
   attackStage: number; attackT: number; attackDur: number;
   /** Equipped weapon: katana | spear | gun | bomb. */
   weapon?: string;
+  /** Koban weapon-power level 0-3 (spear draws longer, etc.). */
+  powerLevel?: number;
   hurt: boolean; dead: boolean; deadT: number;
   alpha: number; time: number;
 }
@@ -2135,7 +2416,7 @@ export function drawPlayerCanvas(ctx: Ctx, p: PlayerPose) {
   else if (p.anim === "jump") lean = 0.08;
   else if (p.anim === "fall") lean = -0.06;
   if (p.hurt) lean = -0.32;
-  if (attacking) lean = p.attackStage === 2 ? 0.22 : 0.14;
+  if (attacking) lean = p.attackStage >= 2 ? 0.22 : 0.14;
 
   if (p.dead) {
     const k = Math.min(1, p.deadT * 2.4);
@@ -2301,7 +2582,7 @@ export function drawPlayerCanvas(ctx: Ctx, p: PlayerPose) {
       const gripF: [number, number] = [shoulder[0] + 20 + ext * 0.5, shoulder[1] + 12];
       const gripB: [number, number] = [shoulder[0] - 6 + ext * 0.35, shoulder[1] + 18];
       const butt: [number, number] = [gripB[0] - 40, gripB[1] + 5];
-      const tipBase: [number, number] = [gripF[0] + 82, gripF[1] - 4];
+      const tipBase: [number, number] = [gripF[0] + 82 + (p.powerLevel ?? 0) * 22, gripF[1] - 4];
       const tip: [number, number] = [tipBase[0] + 26, tipBase[1] - 1];
       if (q > 0.18 && q < 0.75) {
         ctx.strokeStyle = "rgba(200,228,255,0.8)";
@@ -2335,7 +2616,7 @@ export function drawPlayerCanvas(ctx: Ctx, p: PlayerPose) {
       ];
       if (q > 0.08 && q < 0.92) {
         for (let i = 0; i < 3; i++) {
-          const r = 92 + i * 12;
+          const r = 92 + (p.powerLevel ?? 0) * 22 + i * 12;
           ctx.beginPath();
           ctx.arc(shoulder[0], shoulder[1], r, ang - 1.25 * (1 - i * 0.2), ang, false);
           ctx.strokeStyle = i === 0
@@ -2347,8 +2628,8 @@ export function drawPlayerCanvas(ctx: Ctx, p: PlayerPose) {
         }
       }
       const tip: [number, number] = [
-        hand[0] + Math.cos(ang) * 108,
-        hand[1] + Math.sin(ang) * 108,
+        hand[0] + Math.cos(ang) * (108 + (p.powerLevel ?? 0) * 22),
+        hand[1] + Math.sin(ang) * (108 + (p.powerLevel ?? 0) * 22),
       ];
       const butt: [number, number] = [
         hand[0] - Math.cos(ang) * 34,
@@ -2445,6 +2726,9 @@ export function drawPlayerCanvas(ctx: Ctx, p: PlayerPose) {
       [-2.15, 0.55], // 1: horizontal slash
       [0.75, -2.3], // 2: reverse slash
       [-2.75, 0.95], // 3: overhead finisher
+      [0.85, -2.5], // 4 (power Lv1): rising reverse slash
+      [-2.9, 1.05], // 5 (power Lv2): bigger overhead
+      [-2.3, 0.85], // 6 (power Lv3): final sweeping slash
     ];
     const [a0, a1] = arcs[p.attackStage] ?? arcs[0]!;
     const ang = a0 + (a1 - a0) * ease;
@@ -2455,9 +2739,9 @@ export function drawPlayerCanvas(ctx: Ctx, p: PlayerPose) {
     // Slash crescent (trailing arc)
     if (q > 0.08 && q < 0.92) {
       const dirSign = Math.sign(a1 - a0);
-      const trail = 1.15 * (p.attackStage === 2 ? 1.35 : 1);
+      const trail = 1.15 * (p.attackStage >= 2 ? 1.35 : 1);
       for (let i = 0; i < 3; i++) {
-        const r = 58 + i * 9 + (p.attackStage === 2 ? 12 : 0);
+        const r = 58 + i * 9 + (p.attackStage >= 2 ? 12 + (p.attackStage - 2) * 7 : 0);
         ctx.beginPath();
         ctx.arc(shoulder[0], shoulder[1], r, ang - dirSign * trail * (1 - i * 0.22), ang, dirSign < 0);
         ctx.strokeStyle = i === 0
@@ -2513,7 +2797,7 @@ export function drawPlayerCanvas(ctx: Ctx, p: PlayerPose) {
       const gripF: [number, number] = [shoulder[0] + 15, shoulder[1] + 15 + sway * 0.4];
       const gripB: [number, number] = [shoulder[0] - 7, shoulder[1] + 21];
       const butt: [number, number] = [gripB[0] - 34, gripB[1] + 12];
-      const tipBase: [number, number] = [gripF[0] + 62, gripF[1] - 34];
+      const tipBase: [number, number] = [gripF[0] + 62 + (p.powerLevel ?? 0) * 16, gripF[1] - 34 - (p.powerLevel ?? 0) * 8];
       const tip: [number, number] = [tipBase[0] + 17, tipBase[1] - 10];
       limb(ctx, butt[0], butt[1], tipBase[0], tipBase[1], 4.8, "#8a5f30");
       poly(ctx, [tip, [tipBase[0] - 3, tipBase[1] - 5], [tipBase[0] + 5, tipBase[1] + 3]], "#e8eef4");
@@ -4433,6 +4717,159 @@ export function drawGoalGateCanvas(
   ctx.font = "bold 16px 'Hiragino Mincho ProN', 'Yu Mincho', serif";
   ctx.textAlign = "center";
   ctx.fillText(open01 > 0.6 ? "ゴール" : "門", gx, y0 + 46);
+  ctx.restore();
+}
+
+// ---------------------------------------------------------------------------
+// Items: だんご (small heal), おにぎり (large heal) and 小判 (gold coin
+// that powers up weapons). Drawn centred on (cx, cy) at roughly
+// 36px across, with a soft golden glow and orbiting sparkles so they read
+// as pickups at a glance. Used by the game and the map editor alike.
+// ---------------------------------------------------------------------------
+export function drawItemCanvas(
+  ctx: Ctx, kind: "dango" | "onigiri" | "koban", cx: number, cy: number, time: number,
+) {
+  ctx.save();
+  ctx.translate(cx, cy);
+  const pulse = 0.5 + Math.sin(time * 4.2) * 0.5;
+  // Golden glow halo + ground sheen
+  const glow = ctx.createRadialGradient(0, 0, 2, 0, 0, 27);
+  glow.addColorStop(0, `rgba(255,224,140,${0.5 + pulse * 0.22})`);
+  glow.addColorStop(1, "rgba(255,224,140,0)");
+  ctx.fillStyle = glow;
+  ellipse(ctx, 0, 0, 27, 27);
+  ctx.fill();
+  ctx.fillStyle = `rgba(255,215,94,${0.28 + pulse * 0.14})`;
+  ellipse(ctx, 0, 17, 19, 5.5);
+  ctx.fill();
+  // Orbiting sparkles
+  ctx.fillStyle = `rgba(255,246,200,${0.65 + pulse * 0.35})`;
+  for (let i = 0; i < 3; i++) {
+    const a = time * 2.4 + (i * Math.PI * 2) / 3;
+    const sx = Math.cos(a) * 21;
+    const sy = Math.sin(a) * 13 - 2;
+    ctx.beginPath();
+    ctx.moveTo(sx, sy - 4);
+    ctx.lineTo(sx + 1.6, sy - 1.2);
+    ctx.lineTo(sx + 4, sy);
+    ctx.lineTo(sx + 1.6, sy + 1.2);
+    ctx.lineTo(sx, sy + 4);
+    ctx.lineTo(sx - 1.6, sy + 1.2);
+    ctx.lineTo(sx - 4, sy);
+    ctx.lineTo(sx - 1.6, sy - 1.2);
+    ctx.closePath();
+    ctx.fill();
+  }
+  if (kind === "koban") {
+    // Koban: oval gold coin with hammered rim and stamped markings,
+    // slowly flipping (scaleX) so it glints like a pickup.
+    const flip = Math.cos(time * 3.4);
+    ctx.save();
+    ctx.scale(Math.max(0.24, Math.abs(flip)) * Math.sign(flip || 1), 1);
+    const g = ctx.createRadialGradient(-4, -7, 2, 0, 0, 20);
+    g.addColorStop(0, "#ffe9a8");
+    g.addColorStop(0.55, "#f2c94c");
+    g.addColorStop(1, "#c9930a");
+    ctx.fillStyle = g;
+    ellipse(ctx, 0, 0, 12.5, 17.5);
+    ctx.fill();
+    ctx.strokeStyle = "#8a6208";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.strokeStyle = "rgba(138,98,8,0.75)";
+    ctx.lineWidth = 1.6;
+    ellipse(ctx, 0, 0, 9.6, 14.6);
+    ctx.stroke();
+    // Stamped marks: fan crest on top, two vertical strokes below.
+    ctx.fillStyle = "rgba(122,84,6,0.9)";
+    ctx.beginPath();
+    ctx.moveTo(0, -12.5); ctx.lineTo(4.6, -6.4); ctx.lineTo(-4.6, -6.4);
+    ctx.closePath(); ctx.fill();
+    ctx.fillRect(-4.4, -2.6, 2.6, 8.6);
+    ctx.fillRect(1.8, -2.6, 2.6, 8.6);
+    ctx.fillRect(-4.4, 8.2, 8.8, 2.2);
+    ctx.fillStyle = "rgba(255,255,255,0.55)";
+    ellipse(ctx, -4.6, -8.5, 2.6, 5);
+    ctx.fill();
+    ctx.restore();
+  } else if (kind === "dango") {
+    // Skewer, diagonal
+    limb(ctx, -15, 17, 15, -17, 3.4, "#a97a42");
+    limb(ctx, -15, 17, 15, -17, 1.4, "#c89a5e");
+    // Three balls: green / white / pink (hanami dango)
+    const balls: [number, number, string, string][] = [
+      [-9.5, 9.5, "#7fb069", "#5d8a4c"],
+      [0, 0, "#fff6e8", "#e3d3b8"],
+      [9.5, -9.5, "#f2a9c4", "#d67ba0"],
+    ];
+    for (const [bx, by, fill, shade] of balls) {
+      const g = ctx.createRadialGradient(bx - 3, by - 3.5, 1.5, bx, by, 9.5);
+      g.addColorStop(0, fill);
+      g.addColorStop(1, shade);
+      ctx.fillStyle = g;
+      ellipse(ctx, bx, by, 9, 9);
+      ctx.fill();
+      ctx.strokeStyle = OUTLINE;
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+      ctx.fillStyle = "rgba(255,255,255,0.75)";
+      ellipse(ctx, bx - 3.2, by - 3.6, 2.6, 1.8);
+      ctx.fill();
+    }
+  } else {
+    // Onigiri: rounded triangle of rice with a nori band
+    const body = () => {
+      ctx.beginPath();
+      ctx.moveTo(0, -17);
+      ctx.quadraticCurveTo(3, -17, 6, -12);
+      ctx.quadraticCurveTo(15, 2, 16.5, 10);
+      ctx.quadraticCurveTo(17, 15, 11, 15);
+      ctx.lineTo(-11, 15);
+      ctx.quadraticCurveTo(-17, 15, -16.5, 10);
+      ctx.quadraticCurveTo(-15, 2, -6, -12);
+      ctx.quadraticCurveTo(-3, -17, 0, -17);
+      ctx.closePath();
+    };
+    const g = ctx.createLinearGradient(0, -17, 0, 15);
+    g.addColorStop(0, "#ffffff");
+    g.addColorStop(1, "#efe6d2");
+    body();
+    ctx.fillStyle = g;
+    ctx.fill();
+    ctx.strokeStyle = OUTLINE;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    // Rice grain speckles
+    ctx.fillStyle = "rgba(190,175,145,0.8)";
+    for (const [gx, gy] of [[-8, -4], [7, -7], [-3, 1], [10, 3], [-11, 6]] as const) {
+      ellipse(ctx, gx, gy, 1.7, 1.1);
+      ctx.fill();
+    }
+    // Nori band
+    ctx.save();
+    body();
+    ctx.clip();
+    const ng = ctx.createLinearGradient(-8, 0, 8, 0);
+    ng.addColorStop(0, "#1d3325");
+    ng.addColorStop(0.5, "#2e4d38");
+    ng.addColorStop(1, "#1d3325");
+    ctx.fillStyle = ng;
+    rr(ctx, -7.5, 1.5, 15, 15, 2.5);
+    ctx.fill();
+    ctx.fillStyle = "rgba(255,255,255,0.16)";
+    ctx.fillRect(-7.5, 1.5, 15, 2.4);
+    ctx.restore();
+    ctx.strokeStyle = OUTLINE;
+    ctx.lineWidth = 1.6;
+    rr(ctx, -7.5, 1.5, 15, 13.5, 2.5);
+    ctx.stroke();
+    // Sesame dots on the rice
+    ctx.fillStyle = "#4a3a26";
+    for (const [gx, gy] of [[-5, -9], [4, -11], [0, -5]] as const) {
+      ellipse(ctx, gx, gy, 1.3, 0.9);
+      ctx.fill();
+    }
+  }
   ctx.restore();
 }
 
