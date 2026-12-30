@@ -11,13 +11,14 @@ const atlasUrl = "assets/media/atlas.png";
 const heroAtlasUrl = "assets/media/hero-atlas.png";
 import {
   drawBarrelCanvas, drawBossCanvas, drawCanvasBackground, drawCastle,
-  drawCrateCanvas, drawDecorCanvas, drawEnemyCanvas, drawGroundCanvas,
+  drawCrateCanvas, drawDecorCanvas, drawDynPlatformCanvas, drawEnemyCanvas,
+  drawGoalGateCanvas, drawGroundCanvas, drawHanzoCanvas, drawKiteNinjaCanvas,
   drawPlatformCanvas, drawPlayerCanvas, drawRoofCanvas, drawSpikesCanvas,
-  drawTatamiCanvas, drawWallCanvas, drawWaterCanvas,
+  drawTatamiCanvas, drawWallCanvas, drawWaterCanvas, drawWoodFloorCanvas,
 } from "./canvasArt";
 import {
   GROUND_Y, TILE, VIEW_H, VIEW_W, presetStage,
-  type EnemyKind, type Solid, type StageDef,
+  type DynPlatformDef, type EnemyKind, type Solid, type StageDef,
 } from "./stages";
 
 export { VIEW_H, VIEW_W };
@@ -52,6 +53,10 @@ export interface HudState {
    *  Cooldowns tick even while another weapon is equipped. */
   cooldownReady: Record<WeaponKind, number>;
   boss: { name: string; hp: number; maxHp: number } | null;
+  /** Gate goal (karakuri): true while the gate is still barred shut. */
+  gateLocked: boolean;
+  /** Enemies still alive (including the boss); the gate opens at 0. */
+  remainingEnemies: number;
 }
 
 // --- Weapon registry -------------------------------------------------------
@@ -98,7 +103,7 @@ interface EnemySpec {
   /** Ranged kinds retreat when the player gets closer than this. */
   minRange: number;
   windup: number; recover: number; dmg: number; h: number;
-  behavior: "melee" | "spear" | "bow" | "gun" | "ninja";
+  behavior: "melee" | "spear" | "bow" | "gun" | "ninja" | "kite";
 }
 
 export const ENEMY_TYPES: Record<EnemyKind, EnemySpec> = {
@@ -131,7 +136,15 @@ export const ENEMY_TYPES: Record<EnemyKind, EnemySpec> = {
     attackRange: 390, minRange: 235, windup: 0.38, recover: 0.95, dmg: 1, h: 74,
     behavior: "ninja",
   },
-  // The daimyo boss is a separate entity (see Boss below), not a spawn kind.
+  kite: {
+    // Kite-riding ninja: flies overhead tracking the player and drops
+    // fire that spreads along the floor. Fragile; gun / bomb / jump
+    // slash all reach it. h is the hanging body, kite drawn above.
+    name: "凧忍者", hp: 3, speed: 120, chaseSpeed: 168, sight: 560,
+    attackRange: 430, minRange: 0, windup: 0.5, recover: 2.3, dmg: 1, h: 64,
+    behavior: "kite",
+  },
+  // Bosses are separate entities (see Boss below), not spawn kinds.
 };
 
 /**
@@ -171,10 +184,13 @@ interface Enemy {
   turnCd: number;
   /** Summoned by the daimyo (counts toward the summon cap). */
   summoned?: boolean;
+  /** Kite ninja: hover height (body top) and fire-drop charge timer. */
+  homeY: number;
+  chargeT: number;
 }
 
 interface Projectile {
-  kind: "arrow" | "bullet" | "shuriken";
+  kind: "arrow" | "bullet" | "shuriken" | "kunai" | "fire";
   x: number; y: number; vx: number; vy: number;
   life: number;
   rot: number;
@@ -190,9 +206,12 @@ interface PProjectile {
 
 type BossState =
   | "idle" | "intro" | "chase" | "windup" | "strike" | "dashWindup" | "dash"
-  | "rainWindup" | "summon" | "recover" | "stun" | "dead";
+  | "rainWindup" | "summon" | "recover" | "stun" | "dead"
+  // Hanzo patterns: chain sickle, fire rain （火遁）, leaping kunai scatter.
+  | "chainWindup" | "chain" | "fireWindup" | "leapWindup" | "leap";
 
 interface Boss {
+  kind: "daimyo" | "hanzo";
   name: string;
   x: number; y: number; vx: number; vy: number;
   w: number; h: number;
@@ -212,13 +231,53 @@ interface Boss {
   pattern: number;
   dashFromX: number;
   introT: number;
+  /** Hanzo: locked chain-sickle aim angle; kunai thrown this leap. */
+  aimAngle: number;
+  leapThrown: boolean;
 }
 
-interface RainZone { x: number; t: number; spawned: boolean }
+/** Runtime state of a falling / moving platform. */
+interface DynPlatform {
+  def: DynPlatformDef;
+  x: number; y: number; // current top-left
+  dx: number; dy: number; // movement applied this step (for carrying)
+  t: number; // moving: phase time; falling: state timer
+  state: "idle" | "shaking" | "falling" | "gone" | "ghost";
+  vy: number;
+  solid: Solid;
+}
+
+/** Ground flame patch left by dropped fire: spreads sideways along the
+ *  floor it landed on, then dies. left/right bound the contiguous floor
+ *  span at this height, so flames stop at floor edges, pits and steps
+ *  instead of burning over thin air. */
+interface FlamePatch {
+  x: number; y: number; // centre x, floor top y
+  halfW: number; maxHalf: number;
+  /** Current burn extent each side of x (clamped to left/right). */
+  spreadL: number; spreadR: number;
+  left: number; right: number;
+  /** Set when the fire landed on a falling/moving platform: the patch
+   *  rides it, and dies with it if the platform drops away. */
+  plat: DynPlatform | null;
+  t: number; life: number;
+}
+
+/** Hanzo's chain sickle while it is flying out / being reeled back. */
+interface ChainSickle {
+  x: number; y: number; vx: number; vy: number;
+  state: "extend" | "return";
+  dist: number;
+  struck: boolean;
+}
+
+interface RainZone { x: number; t: number; spawned: boolean; fire?: boolean }
 
 interface Particle {
   x: number; y: number; vx: number; vy: number;
   life: number; maxLife: number; color: string; size: number; grav: number;
+  /** Round soft puff (smoke) instead of the default square spark. */
+  round?: boolean;
 }
 interface FloatText { x: number; y: number; text: string; color: string; life: number }
 
@@ -245,7 +304,6 @@ export class Game {
   private ctx: CanvasRenderingContext2D;
   private atlas = new Image();
   private atlasReady = false;
-  private atlasFailed = false;
   // Sprite-mode player frames from the new hero motion sheet.
   private heroAtlas = new Image();
   private heroReady = false;
@@ -290,6 +348,13 @@ export class Game {
   private boss: Boss | null = null;
   private rainZones: RainZone[] = [];
   private gateSolids: Solid[] = [];
+  private dynPlatforms: DynPlatform[] = [];
+  private flames: FlamePatch[] = [];
+  private chain: ChainSickle | null = null;
+  /** Gate goal opening animation 0 (barred) .. 1 (fully open). */
+  private goalOpenT = 0;
+  private goalAnnounced = false;
+  private gateNoticeT = 0;
   private bossTriggered = false;
   private totalEnemies = 0;
   private noticeT = 0;
@@ -300,12 +365,10 @@ export class Game {
     const ctx = canvas.getContext("2d");
     if (!ctx) throw new Error("canvas 2d unavailable");
     this.ctx = ctx;
-    this.atlas.onload = () => { this.atlasReady = true; };
-    this.atlas.onerror = () => { this.atlasFailed = true; };
     this.atlas.src = atlasUrl;
-    this.heroAtlas.onload = () => { this.heroReady = true; };
-    this.heroAtlas.onerror = () => { this.heroReady = false; };
+    this.atlas.onload = () => { this.atlasReady = true; };
     this.heroAtlas.src = heroAtlasUrl;
+    this.heroAtlas.onload = () => { this.heroReady = true; };
     this.reset();
   }
 
@@ -370,6 +433,19 @@ export class Game {
     this.pProjectiles = [];
     this.rainZones = [];
     this.gateSolids = [];
+    this.flames = [];
+    this.chain = null;
+    this.goalOpenT = 0;
+    this.goalAnnounced = false;
+    this.gateNoticeT = 0;
+    this.dynPlatforms = (this.level.platforms ?? []).map((def) => ({
+      def, x: def.x, y: def.y, dx: 0, dy: 0,
+      t: def.phase ?? 0, state: "idle" as const, vy: 0,
+      solid: {
+        x: def.x, y: def.y, w: def.w, h: 16, kind: "platform" as const,
+        oneWay: true, style: "wood" as const,
+      },
+    }));
     this.bossTriggered = false;
     this.shake = 0;
     this.p.gunCd = 0;
@@ -385,35 +461,38 @@ export class Game {
     });
     this.enemies = this.level.spawns.map((s) => {
       const spec = ENEMY_TYPES[s.kind];
+      const kite = s.kind === "kite";
       return {
-        kind: s.kind, x: s.x, y: s.top - spec.h, vx: 0, vy: 0,
-        w: 32, h: spec.h, hp: spec.hp, maxHp: spec.hp,
-        dir: -1 as const, homeX: s.x,
+        kind: s.kind,
+        // Kite ninja spawn top is the hanging body's top, not the floor.
+        x: s.x, y: kite ? s.top : s.top - spec.h, vx: 0, vy: 0,
+        w: kite ? 36 : 32, h: spec.h, hp: spec.hp, maxHp: spec.hp,
+        dir: -1 as const, homeX: s.x + (kite ? 18 : 16),
         state: "patrol" as const, t: Math.random() * 2, flash: 0,
         animT: Math.random() * 2, struck: false, grounded: false,
-        cooldown: 0.6 + Math.random() * 0.8, leapCd: 0, aimAngle: Math.PI,
+        cooldown: 1.1 + Math.random() * 0.9, leapCd: 0, aimAngle: Math.PI,
         retreating: false, turnCd: 0,
+        homeY: s.top, chargeT: 0,
       };
     });
     const bs = this.level.boss;
+    const hanzo = bs?.kind === "hanzo";
     this.boss = bs ? {
-      name: bs.name, x: bs.x, y: bs.top - 116, vx: 0, vy: 0,
-      w: 46, h: 116, hp: 64, maxHp: 64, dir: -1,
+      kind: hanzo ? "hanzo" : "daimyo",
+      name: bs.name,
+      x: bs.x, y: bs.top - (hanzo ? 92 : 116), vx: 0, vy: 0,
+      w: hanzo ? 40 : 46, h: hanzo ? 92 : 116,
+      hp: hanzo ? 52 : 64, maxHp: hanzo ? 52 : 64, dir: -1,
       state: "idle", t: 0, flash: 0, animT: 0, grounded: false,
       attackStep: 0, comboLeft: 0, struck: false, poise: 0,
       phase2: false, summonsDone: 0, pattern: 0, dashFromX: bs.x, introT: 0,
+      aimAngle: Math.PI, leapThrown: false,
     } : null;
     this.totalEnemies = this.enemies.length + (this.boss ? 1 : 0);
     this.emitHud();
   }
 
   setGraphicsMode(mode: GraphicsMode) { this.graphicsMode = mode; }
-
-  /** True when drawing should use the Canvas art: either Canvas mode is
-   *  selected, or sprite mode is selected but atlas.png is missing. */
-  private get useCanvasArt(): boolean {
-    return this.graphicsMode === "canvas" || this.atlasFailed;
-  }
 
   beginPlay() {
     this.reset();
@@ -467,30 +546,52 @@ export class Game {
       boss: this.boss && this.bossTriggered && this.boss.state !== "dead"
         ? { name: this.boss.name, hp: Math.max(0, this.boss.hp), maxHp: this.boss.maxHp }
         : null,
+      gateLocked: this.level.goalKind === "gate" && this.remainingEnemies() > 0,
+      remainingEnemies: this.remainingEnemies(),
     });
+  }
+
+  private remainingEnemies(): number {
+    return Math.max(0, this.totalEnemies - this.kills);
   }
 
   // --- physics helpers ----------------------------------------------------
   private solids(): Solid[] {
-    return this.gateSolids.length
-      ? this.level.solids.concat(this.gateSolids)
-      : this.level.solids;
+    const dyn = this.dynPlatforms
+      .filter((d) => d.state === "idle" || d.state === "shaking")
+      .map((d) => d.solid);
+    const gate: Solid[] = this.level.goalKind === "gate" && this.goalOpenT < 0.6
+      ? [{
+          x: this.level.goalX - 12, y: this.level.goalY - 196, w: 24, h: 196,
+          kind: "stone", cap: false,
+        }]
+      : [];
+    if (!dyn.length && !gate.length && !this.gateSolids.length) return this.level.solids;
+    return this.level.solids.concat(this.gateSolids, dyn, gate);
   }
 
   private collide(e: { x: number; y: number; w: number; h: number; vx: number; vy: number }, dt: number) {
     let grounded = false;
-    // X axis
+    // X axis. Only resolve as a side hit when the entity was actually
+    // outside the solid on that side before this step. A pre-existing
+    // overlap (e.g. feet sunk a few px into the floor while a moving
+    // platform carries the rider down/up at floor level) must never be
+    // ejected to the solid's far edge — floor segments are hundreds of
+    // px wide, so that ejection read as a teleport across the stage
+    // the moment a direction key was pressed. Shallow vertical overlap
+    // is left for the Y pass below to lift the entity back on top.
+    const prevX = e.x;
     e.x += e.vx * dt;
     for (const s of this.solids()) {
       if (s.oneWay) continue;
       if (e.x < s.x + s.w && e.x + e.w > s.x && e.y < s.y + s.h && e.y + e.h > s.y) {
-        if (e.vx > 0) e.x = s.x - e.w;
-        else if (e.vx < 0) e.x = s.x + s.w;
-        e.vx = 0;
+        if (e.vx > 0 && prevX + e.w <= s.x + 1) { e.x = s.x - e.w; e.vx = 0; }
+        else if (e.vx < 0 && prevX >= s.x + s.w - 1) { e.x = s.x + s.w; e.vx = 0; }
       }
     }
     // Y axis
     const prevBottom = e.y + e.h;
+    const prevTop = e.y;
     e.y += e.vy * dt;
     for (const s of this.solids()) {
       if (!(e.x < s.x + s.w && e.x + e.w > s.x && e.y < s.y + s.h && e.y + e.h > s.y)) continue;
@@ -500,12 +601,19 @@ export class Game {
         }
         continue;
       }
-      if (e.vy > 0 && prevBottom <= s.y + Math.max(10, e.vy * dt + 2)) {
+      if (e.vy >= 0 && prevBottom <= s.y + Math.max(10, e.vy * dt + 2)) {
         e.y = s.y - e.h; e.vy = 0; grounded = true;
-      } else if (e.vy < 0) {
+      } else if (e.vy < 0 && prevTop >= s.y + s.h - Math.max(10, -e.vy * dt + 2)) {
+        // Genuine underside hit (head was below the solid last step).
+        // Without the prevTop guard, jumping while embedded in a tall
+        // floor segment would drop the entity to the segment's bottom.
         e.y = s.y + s.h; e.vy = 0;
-      } else if (e.vy >= 0) {
-        e.y = s.y - e.h; e.vy = 0; grounded = true;
+      } else if (prevBottom <= s.y + 14) {
+        // Shallow embed in the top surface (platform carry / step-up):
+        // rest back on top instead of sinking or being ejected.
+        e.y = s.y - e.h;
+        if (e.vy > 0) e.vy = 0;
+        grounded = true;
       }
     }
     e.x = Math.max(8, Math.min(this.level.worldW - e.w - 8, e.x));
@@ -524,6 +632,30 @@ export class Game {
     }
   }
 
+  /**
+   * Vanish smoke: soft round puffs billowing up over a wide area.
+   * Used when a kite ninja is defeated — body and kite disappear in
+   * the puff instead of falling and lingering as a corpse.
+   */
+  private smokePuff(cx: number, top: number, bottom: number) {
+    const colors = [
+      "rgba(216,218,224,0.55)", "rgba(178,182,196,0.5)",
+      "rgba(120,126,148,0.45)", "rgba(240,236,224,0.5)",
+    ];
+    for (let i = 0; i < 26; i++) {
+      const x = cx + (Math.random() - 0.5) * 104;
+      const y = top + Math.random() * (bottom - top);
+      this.particles.push({
+        x, y,
+        vx: (x - cx) * 0.9 + (Math.random() - 0.5) * 36,
+        vy: -26 - Math.random() * 58,
+        life: 0, maxLife: 0.45 + Math.random() * 0.4,
+        color: colors[i % colors.length] ?? "rgba(216,218,224,0.55)",
+        size: 11 + Math.random() * 15, grav: 42, round: true,
+      });
+    }
+  }
+
   // --- update -------------------------------------------------------------
   private update(dt: number) {
     const p = this.p;
@@ -534,6 +666,7 @@ export class Game {
     p.bombCd = Math.max(0, p.bombCd - dt);
     this.noticeT = Math.max(0, this.noticeT - dt);
     p.invincible = Math.max(0, p.invincible - dt);
+    this.gateNoticeT = Math.max(0, this.gateNoticeT - dt);
     p.hurtT = Math.max(0, p.hurtT - dt);
     p.landT = Math.max(0, p.landT - dt);
     this.shake = Math.max(0, this.shake - dt * 26);
@@ -550,6 +683,9 @@ export class Game {
       this.updateFx(dt);
       return;
     }
+
+    // Dynamic platforms move first and carry whoever stands on them.
+    this.updatePlatforms(dt);
 
     const attacking = p.attackStage >= 0;
     const maxSpeed = 345;
@@ -617,6 +753,8 @@ export class Game {
     // Enemies + boss
     for (const e of this.enemies) this.updateEnemy(e, dt);
     this.updateBoss(dt);
+    this.updateChain(dt);
+    this.updateFlames(dt);
     this.updateProjectiles(dt);
     this.updatePProjectiles(dt);
     this.updateRain(dt);
@@ -628,7 +766,9 @@ export class Game {
     this.camX = Math.max(0, Math.min(Math.max(0, this.level.worldW - VIEW_W), this.camX));
 
     // Goal
-    if (p.x + p.w >= this.level.goalX && this.phase === "playing" &&
+    if (this.level.goalKind === "gate") {
+      this.updateGateGoal(dt);
+    } else if (p.x + p.w >= this.level.goalX && this.phase === "playing" &&
         (!this.boss || this.boss.state === "dead") &&
         p.y + p.h > this.level.goalY - 150 && p.y < this.level.goalY + 24) {
       this.phase = "clear";
@@ -648,6 +788,297 @@ export class Game {
     return this.level.hazards.some(
       (h) => p.x + p.w > h.x && p.x < h.x + h.w && p.y + p.h > h.y - 30,
     );
+  }
+
+
+  // --- dynamic platforms （落ちる床 / 動く床） ------------------------------
+  /** Platform the entity is standing on (feet at its top surface).
+   *  The feet must be at (or a hair above) the platform top: someone
+   *  standing on the static floor a few px below a lift's top surface
+   *  is standing on the floor, not riding the lift. The loose +10px
+   *  tolerance used before made the lift "carry" floor-standing
+   *  players, sinking them into the floor on descent — and the next
+   *  direction input then ejected them sideways (see collide). */
+  private standingPlatform(e: { x: number; y: number; w: number; h: number }): DynPlatform | null {
+    const bottom = e.y + e.h;
+    for (const d of this.dynPlatforms) {
+      if (d.state !== "idle" && d.state !== "shaking") continue;
+      if (e.x + e.w > d.x + 2 && e.x < d.x + d.def.w - 2 &&
+          bottom >= d.y - 6 && bottom <= d.y + 2) return d;
+    }
+    return null;
+  }
+
+  private updatePlatforms(dt: number) {
+    const p = this.p;
+    // Who is standing where, before anything moves (for carrying).
+    const pPlat = !p.dead && p.grounded ? this.standingPlatform(p) : null;
+    const ePlat = new Map<Enemy, DynPlatform>();
+    for (const e of this.enemies) {
+      if (e.state === "dead" || e.kind === "kite" || !e.grounded) continue;
+      const d = this.standingPlatform(e);
+      if (d) ePlat.set(e, d);
+    }
+    for (const d of this.dynPlatforms) {
+      const prevX = d.x;
+      const prevY = d.y;
+      if (d.def.kind === "moving") {
+        d.t += dt;
+        const range = d.def.range ?? 192;
+        const speed = d.def.speed ?? 90;
+        // Sinusoidal ping-pong: eases at both ends, peak speed ~1.3x.
+        const period = Math.max(0.8, (2 * range) / speed) * 1.2;
+        const off = range * (0.5 - 0.5 * Math.cos((d.t / period) * Math.PI * 2));
+        if (d.def.axis === "y") d.y = d.def.y - off;
+        else d.x = d.def.x + off;
+      } else {
+        // Falling floor state machine: idle -> shaking (stood on) ->
+        // falling -> gone -> ghost (about to return) -> idle.
+        switch (d.state) {
+          case "idle":
+            if (pPlat === d && !p.dead) {
+              d.state = "shaking";
+              d.t = 0.55;
+              this.sfx.creak();
+            }
+            break;
+          case "shaking":
+            d.t -= dt;
+            if (d.t <= 0) {
+              d.state = "falling";
+              d.vy = 30;
+              this.sfx.platformFall();
+              this.burst(d.x + d.def.w / 2, d.y + 8, "#c9b083", 10, 140);
+            }
+            break;
+          case "falling":
+            d.vy = Math.min(900, d.vy + GRAVITY * 0.85 * dt);
+            d.y += d.vy * dt;
+            if (d.y > VIEW_H + 70) { d.state = "gone"; d.t = 2.4; }
+            break;
+          case "gone":
+            d.t -= dt;
+            if (d.t <= 0) { d.state = "ghost"; d.t = 0.55; d.x = d.def.x; d.y = d.def.y; }
+            break;
+          case "ghost": {
+            d.t -= dt;
+            // Don't materialise inside the player; wait until clear.
+            const blocked = p.x + p.w > d.x && p.x < d.x + d.def.w &&
+              p.y + p.h > d.y - 4 && p.y < d.y + 20;
+            if (d.t <= 0 && !blocked) {
+              d.state = "idle";
+              d.vy = 0;
+              this.burst(d.x + d.def.w / 2, d.y + 6, "#ffe9a8", 8, 110);
+            }
+            break;
+          }
+        }
+      }
+      d.dx = d.x - prevX;
+      d.dy = d.y - prevY;
+      d.solid.x = d.x;
+      d.solid.y = d.y;
+    }
+    // Carry riders by their platform's movement this step.
+    const carry = (e: { x: number; y: number; w: number; h: number }, d: DynPlatform) => {
+      if (d.dx === 0 && d.dy === 0) return;
+      const oldX = e.x;
+      e.x += d.dx;
+      // Wall guard: horizontal carry must not shove the rider into a
+      // static solid they were outside of; leave them at the wall face
+      // (the platform slides on without them) instead of embedding.
+      if (d.dx !== 0 && this.level.solids.some((sol) => !sol.oneWay &&
+          e.x < sol.x + sol.w && e.x + e.w > sol.x &&
+          e.y < sol.y + sol.h && e.y + e.h > sol.y &&
+          !(oldX < sol.x + sol.w && oldX + e.w > sol.x &&
+            e.y < sol.y + sol.h && e.y + e.h > sol.y))) {
+        e.x = oldX;
+      }
+      if (d.dy !== 0) {
+        const oldY = e.y;
+        const oldBottom = e.y + e.h;
+        e.y += d.dy;
+        // Crush guard: if carrying up would embed the rider in a solid
+        // ceiling, leave them behind (the one-way floor slides past).
+        if (d.dy < 0 && this.level.solids.some((sol) => !sol.oneWay &&
+            e.x < sol.x + sol.w && e.x + e.w > sol.x &&
+            e.y < sol.y + sol.h && e.y + e.h > sol.y)) {
+          e.y = oldY;
+        }
+        // Floor guard: carrying down must never sink the rider into a
+        // static floor the platform descends into (custom-stage lifts
+        // can dip below floor level). Rest the rider on that floor and
+        // let the platform continue down without them.
+        if (d.dy > 0) {
+          for (const sol of this.level.solids) {
+            if (sol.oneWay) continue;
+            if (e.x < sol.x + sol.w && e.x + e.w > sol.x &&
+                oldBottom <= sol.y + 2 && e.y + e.h > sol.y) {
+              e.y = sol.y - e.h;
+            }
+          }
+        }
+      }
+      e.x = Math.max(8, Math.min(this.level.worldW - e.w - 8, e.x));
+    };
+    if (pPlat) carry(p, pPlat);
+    for (const [e, d] of ePlat) carry(e, d);
+  }
+
+  // --- gate goal （全敵撃破で門が開く） -------------------------------------
+  private updateGateGoal(dt: number) {
+    const p = this.p;
+    const remaining = this.remainingEnemies();
+    if (remaining <= 0 && this.goalOpenT < 1) {
+      if (!this.goalAnnounced) {
+        this.goalAnnounced = true;
+        this.sfx.gateOpen();
+        this.sfx.drum();
+        this.shake = Math.max(this.shake, 5);
+        this.texts.push({
+          x: this.level.goalX, y: this.level.goalY - 220,
+          text: "門が開いた!", color: "#ffd75e", life: 0,
+        });
+        this.burst(this.level.goalX, this.level.goalY - 90, "#ffd75e", 34, 300);
+        this.emitHud();
+      }
+      this.goalOpenT = Math.min(1, this.goalOpenT + dt / 0.9);
+    }
+    if (this.phase !== "playing" || p.dead) return;
+    const pcx = p.x + p.w / 2;
+    const atGateHeight = p.y + p.h > this.level.goalY - 170 && p.y < this.level.goalY + 24;
+    if (this.goalOpenT > 0.55 && Math.abs(pcx - this.level.goalX) < 46 && atGateHeight) {
+      this.phase = "clear";
+      this.sfx.clear();
+      this.burst(pcx, p.y, "#d4a017", 40, 320);
+      this.burst(pcx, p.y, "#e88bb0", 30, 260);
+      this.onClear?.(Math.round(this.timeMs), this.kills);
+    } else if (remaining > 0 && Math.abs(pcx - this.level.goalX) < 96 && atGateHeight &&
+        this.gateNoticeT <= 0) {
+      this.gateNoticeT = 1.6;
+      this.texts.push({
+        x: pcx, y: p.y - 20,
+        text: `門は閉まっている… 残り敵${remaining}体`, color: "#ffb3a0", life: 0,
+      });
+    }
+  }
+
+  // --- ground flames （床を伝う炎） ------------------------------------------
+  private igniteFlame(x: number, floorY: number, hitSolid?: Solid, maxHalf = 82) {
+    // Bound the burn to the contiguous floor span at this exact height:
+    // walk outward across solids whose top matches floorY and that touch
+    // or overlap the span so far. A pit, a floor edge or a step up/down
+    // (different top) stops the spread there.
+    let left = hitSolid ? hitSolid.x : x - maxHalf;
+    let right = hitSolid ? hitSolid.x + hitSolid.w : x + maxHalf;
+    const plat = hitSolid
+      ? this.dynPlatforms.find((d) => d.solid === hitSolid) ?? null
+      : null;
+    // Dynamic platforms never join the span: fire on one stays on that
+    // platform alone, and fire on static floor doesn't creep onto a
+    // platform that may drop/move away and leave it burning over a pit.
+    let expanded = !plat;
+    while (expanded) {
+      expanded = false;
+      for (const s of this.solids()) {
+        if (Math.abs(s.y - floorY) > 1) continue;
+        if (this.dynPlatforms.some((d) => d.solid === s)) continue;
+        if (s.x <= right + 2 && s.x + s.w >= left - 2) {
+          if (s.x < left) { left = s.x; expanded = true; }
+          if (s.x + s.w > right) { right = s.x + s.w; expanded = true; }
+        }
+      }
+    }
+    this.flames.push({
+      x, y: floorY, halfW: 12, maxHalf, spreadL: 0, spreadR: 0,
+      left, right, plat, t: 0, life: 2.8,
+    });
+    this.sfx.flameIgnite();
+    this.burst(x, floorY - 6, "#f5a623", 14, 210);
+    this.burst(x, floorY - 4, "#e67e22", 10, 150);
+  }
+
+  private updateFlames(dt: number) {
+    const p = this.p;
+    for (const f of this.flames) {
+      f.t += dt;
+      // Fire on a dynamic platform rides it; if the platform drops or
+      // vanishes, the patch goes with it rather than floating in air.
+      if (f.plat) {
+        if (f.plat.state === "falling" || f.plat.state === "gone" || f.plat.state === "ghost") {
+          f.t = f.life;
+          continue;
+        }
+        f.x += f.plat.dx;
+        f.left += f.plat.dx;
+        f.right += f.plat.dx;
+        f.y = f.plat.y;
+      }
+      // Spread sideways fast, burn, then shrink away — but never past
+      // the floor span it ignited on.
+      const grow = Math.min(1, f.t / 0.55);
+      const shrink = f.t > f.life - 0.5 ? Math.max(0, (f.life - f.t) / 0.5) : 1;
+      f.halfW = f.maxHalf * grow * shrink;
+      f.spreadL = Math.min(f.halfW, Math.max(0, f.x - f.left));
+      f.spreadR = Math.min(f.halfW, Math.max(0, f.right - f.x));
+      if (Math.random() < 0.5 && f.spreadL + f.spreadR > 0) {
+        this.particles.push({
+          x: f.x - f.spreadL + Math.random() * (f.spreadL + f.spreadR), y: f.y - 4,
+          vx: (Math.random() - 0.5) * 36, vy: -70 - Math.random() * 80,
+          life: 0, maxLife: 0.4 + Math.random() * 0.3,
+          color: Math.random() < 0.5 ? "#f5a623" : "#e67e22",
+          size: 3 + Math.random() * 4, grav: -160,
+        });
+      }
+      if (!p.dead && p.x + p.w > f.x - f.spreadL && p.x < f.x + f.spreadR &&
+          p.y + p.h > f.y - 36 && p.y < f.y + 8) {
+        this.damagePlayer(f.x, 1);
+      }
+    }
+    this.flames = this.flames.filter((f) => f.t < f.life);
+  }
+
+  // --- Hanzo's chain sickle -------------------------------------------------
+  private updateChain(dt: number) {
+    const ch = this.chain;
+    const b = this.boss;
+    if (!ch || !b) return;
+    const p = this.p;
+    if (b.state === "dead" || b.state === "stun") ch.state = "return";
+    if (ch.state === "extend") {
+      const stepX = ch.vx * dt;
+      const stepY = ch.vy * dt;
+      ch.x += stepX;
+      ch.y += stepY;
+      ch.dist += Math.hypot(stepX, stepY);
+      if (!ch.struck && !p.dead &&
+          ch.x > p.x - 6 && ch.x < p.x + p.w + 6 &&
+          ch.y > p.y - 4 && ch.y < p.y + p.h + 4) {
+        ch.struck = true;
+        this.damagePlayer(b.x + b.w / 2, 1);
+        ch.state = "return";
+      } else if (ch.dist > 480 || this.pointInSolid(ch.x, ch.y)) {
+        if (this.pointInSolid(ch.x, ch.y)) this.burst(ch.x, ch.y, "#cfd8e2", 8, 180);
+        ch.state = "return";
+      }
+    } else {
+      const hx = b.x + b.w / 2 + b.dir * 26;
+      const hy = b.y + 30;
+      const dx = hx - ch.x;
+      const dy = hy - ch.y;
+      const dist = Math.hypot(dx, dy);
+      const speed = 1020;
+      if (dist < speed * dt + 14) {
+        this.chain = null;
+        if (b.state === "chain") {
+          b.state = "recover";
+          b.t = b.phase2 ? 0.5 : 0.68;
+        }
+        return;
+      }
+      ch.x += (dx / dist) * speed * dt;
+      ch.y += (dy / dist) * speed * dt;
+    }
   }
 
   private updateAttack(dt: number) {
@@ -740,7 +1171,23 @@ export class Game {
       this.kills++;
       this.sfx.enemyDown();
       this.burst(e.x + e.w / 2, e.y + e.h / 2, "#c0392b", 18, 280);
+      if (e.kind === "kite") {
+        // Vanish on the spot: no falling corpse, no lingering kite.
+        // Smoke covers the hanging body and the kite above it (kite
+        // centre sits ~60px above the body's top), with a few kite
+        // fragments. Fire already dropped stays in play as-is.
+        e.vx = 0; e.vy = 0; e.chargeT = 0;
+        this.smokePuff(e.x + e.w / 2, e.y - 104, e.y + e.h);
+        this.burst(e.x + e.w / 2, e.y - 58, "#e8e0c8", 12, 240);
+        this.burst(e.x + e.w / 2, e.y - 58, "#24406b", 8, 200);
+      }
       this.texts.push({ x: e.x + e.w / 2, y: e.y - 30, text: "撃破!", color: "#ffb3a0", life: 0 });
+    } else if (e.kind === "kite") {
+      // Kite ninja is knocked sideways but stays airborne (no stun fall).
+      e.vx = dir * Math.min(knock, 200);
+      e.vy = 0;
+      e.chargeT = 0;
+      e.cooldown = Math.max(e.cooldown, 0.9);
     } else {
       e.state = "stun";
       e.t = 0.28;
@@ -769,6 +1216,7 @@ export class Game {
       this.kills++;
       this.gateSolids = [];
       this.rainZones = [];
+      this.chain = null;
       this.shake = Math.max(this.shake, 9);
       this.sfx.roar();
       this.sfx.enemyDown();
@@ -776,7 +1224,8 @@ export class Game {
       this.burst(b.x + b.w / 2, b.y + b.h / 3, "#ffd75e", 30, 300);
       this.texts.push({
         x: b.x + b.w / 2, y: b.y - 44,
-        text: "大名撃破!", color: "#ffd75e", life: 0,
+        text: b.kind === "hanzo" ? "半蔵撃破!" : "大名撃破!",
+        color: "#ffd75e", life: 0,
       });
       this.emitHud();
       return;
@@ -789,15 +1238,19 @@ export class Game {
       this.burst(b.x + b.w / 2, b.y + b.h / 2, "#e67e22", 30, 340);
       this.texts.push({
         x: b.x + b.w / 2, y: b.y - 44,
-        text: "大名が怒り狂った!", color: "#ff9a66", life: 0,
+        text: b.kind === "hanzo" ? "半蔵が本気を出した!" : "大名が怒り狂った!",
+        color: "#ff9a66", life: 0,
       });
     }
-    // Poise break: only heavy accumulated damage staggers the daimyo,
-    // and never mid-dash.
-    if (b.poise >= 14 && b.state !== "dash" && b.state !== "intro") {
+    // Poise break: only heavy accumulated damage staggers a boss, and
+    // never mid-dash / mid-leap. Hanzo is lighter: poise 12, stun 1.15s.
+    const poiseLimit = b.kind === "hanzo" ? 12 : 14;
+    if (b.poise >= poiseLimit && b.state !== "dash" && b.state !== "leap" &&
+        b.state !== "intro") {
       b.poise = 0;
       b.state = "stun";
-      b.t = 1.25;
+      b.t = b.kind === "hanzo" ? 1.15 : 1.25;
+      this.chain = null;
       b.vx = dir * 120;
       this.texts.push({
         x: b.x + b.w / 2, y: b.y - 30,
@@ -965,7 +1418,7 @@ export class Game {
     const hitX0 = p.dir > 0 ? cx - 14 : cx - stage.range - 8;
     const hitX1 = p.dir > 0 ? cx + stage.range + 8 : cx + 14;
     for (const pr of this.projectiles) {
-      if (pr.kind === "bullet" || pr.stuckT > 0) continue;
+      if (pr.kind === "bullet" || pr.kind === "fire" || pr.stuckT > 0) continue;
       if (pr.x < hitX0 || pr.x > hitX1) continue;
       if (pr.y < p.y - 40 || pr.y > p.y + p.h + 14) continue;
       pr.life = 99;
@@ -984,6 +1437,12 @@ export class Game {
     );
   }
 
+  private solidAt(x: number, y: number): Solid | undefined {
+    return this.solids().find(
+      (s) => x >= s.x && x <= s.x + s.w && y >= s.y && y <= s.y + s.h,
+    );
+  }
+
   private updateProjectiles(dt: number) {
     const p = this.p;
     for (const pr of this.projectiles) {
@@ -991,13 +1450,31 @@ export class Game {
       pr.life += dt;
       if (pr.kind === "arrow") pr.vy += 880 * dt;
       else if (pr.kind === "shuriken") { pr.vy += 90 * dt; pr.rot += dt * 26; }
+      else if (pr.kind === "kunai") { pr.vy += 430 * dt; pr.rot += dt * 18; }
+      else if (pr.kind === "fire") {
+        pr.vy += 1050 * dt;
+        if (Math.random() < 0.85) {
+          this.particles.push({
+            x: pr.x + (Math.random() - 0.5) * 10, y: pr.y - 6,
+            vx: (Math.random() - 0.5) * 40, vy: -60 - Math.random() * 70,
+            life: 0, maxLife: 0.32, color: "#f5a623", size: 3.4, grav: -120,
+          });
+        }
+      }
       // Sub-step fast projectiles so bullets can't tunnel through cover.
       const steps = pr.kind === "bullet" ? 4 : 2;
       for (let i = 0; i < steps; i++) {
         pr.x += (pr.vx * dt) / steps;
         pr.y += (pr.vy * dt) / steps;
-        if (this.pointInSolid(pr.x, pr.y)) {
-          if (pr.kind === "arrow") {
+        const hitSolid = this.solidAt(pr.x, pr.y);
+        if (hitSolid) {
+          if (pr.kind === "fire") {
+            // Fire lands: ignite a flame patch that spreads sideways
+            // along the floor it fell on.
+            pr.life = 99;
+            if (pr.vy > 0) this.igniteFlame(pr.x, hitSolid.y, hitSolid);
+            else this.burst(pr.x, pr.y, "#f5a623", 12, 200);
+          } else if (pr.kind === "arrow") {
             pr.stuckT = 1.6; // sticks into wood / earth, then fades
             pr.x -= pr.vx * 0.012;
             pr.y -= pr.vy * 0.012;
@@ -1096,7 +1573,15 @@ export class Game {
       const overlap = p.x + p.w - 8 > h.x && p.x + 8 < h.x + h.w && p.y + p.h > h.y + 6 && p.y < h.y + h.h;
       if (!overlap) continue;
       if (h.kind === "spikes") {
-        this.damagePlayer(p.x + p.w / 2 + (p.dir > 0 ? 40 : -40), 1);
+        // Bounce toward the nearest edge of the spike bed, high enough
+        // to clear it under the invincibility window. Knocking back by
+        // facing alone could chain damage across a wide pit bed (the
+        // karakuri pits) with no way out at low HP.
+        const pcx = p.x + p.w / 2;
+        const dirOut = pcx - h.x < h.x + h.w - pcx ? -1 : 1;
+        const wasInvincible = p.invincible > 0;
+        this.damagePlayer(pcx - dirOut * 40, 1);
+        if (!wasInvincible && !p.dead) p.vy = -540;
       } else if (h.kind === "water" && p.y + p.h > h.y + 8) {
         // Fell in the moat: lose 1 HP and climb back to the last safe ground.
         if (p.invincible <= 0) {
@@ -1129,9 +1614,28 @@ export class Game {
     e.turnCd = Math.max(0, e.turnCd - dt);
     if (e.state === "dead") {
       e.t += dt;
+      if (e.kind === "kite") {
+        // Vanished in smoke at the moment of defeat: no gravity,
+        // no falling body or kite left behind.
+        e.vx = 0; e.vy = 0;
+        return;
+      }
       e.vy = Math.min(980, e.vy + GRAVITY * dt);
       e.vx *= Math.pow(0.02, dt);
       e.grounded = this.collide(e, dt);
+      return;
+    }
+    if (e.y > VIEW_H + 140) {
+      // Knocked out of the world (pit / off a roof): counts as defeated so
+      // the gate goal can never soft-lock on an unreachable enemy.
+      e.state = "dead";
+      e.t = 0;
+      this.kills++;
+      this.emitHud();
+      return;
+    }
+    if (e.kind === "kite") {
+      this.updateKite(e, dt);
       return;
     }
     const pcx = p.x + p.w / 2;
@@ -1304,7 +1808,56 @@ export class Game {
     }
   }
 
-  // --- Daimyo boss ---------------------------------------------------------
+
+  /** Kite ninja: hovers overhead, tracks the player within its territory,
+   *  and periodically charges then drops fire straight down. The dropped
+   *  flame spreads along the floor (see igniteFlame). */
+  private updateKite(e: Enemy, dt: number) {
+    const p = this.p;
+    const spec = ENEMY_TYPES.kite;
+    const pcx = p.x + p.w / 2;
+    const ecx = e.x + e.w / 2;
+    const dx = pcx - ecx;
+    const charging = e.chargeT > 0;
+    // Flight: patrol around home, drift toward the player when in sight,
+    // always staying inside the home territory so it can be hunted down.
+    let targetX: number;
+    if (!p.dead && Math.abs(pcx - e.homeX) < spec.sight) {
+      targetX = Math.max(e.homeX - 250, Math.min(e.homeX + 250, pcx));
+    } else {
+      targetX = e.homeX + Math.sin(e.animT * 0.55) * 170;
+    }
+    const speed = charging ? 42 : spec.chaseSpeed;
+    const move = Math.max(-speed * dt, Math.min(speed * dt, targetX - ecx));
+    e.x += move;
+    e.vx = dt > 0 ? move / dt : 0;
+    if (Math.abs(dx) > 30) e.dir = dx > 0 ? 1 : -1;
+    e.y = e.homeY + Math.sin(e.animT * 2.3) * 10;
+    e.vy = 0;
+    e.grounded = false;
+    e.x = Math.max(8, Math.min(this.level.worldW - e.w - 8, e.x));
+    // Fire drop: telegraph charge (fireball grows in hand), then drop.
+    if (charging) {
+      e.chargeT -= dt;
+      if (e.chargeT <= 0) {
+        const sx = ecx + e.dir * 22;
+        const sy = e.y + 34;
+        this.projectiles.push({
+          kind: "fire", x: sx, y: sy,
+          vx: e.vx * 0.3 + Math.max(-55, Math.min(55, dx * 0.22)),
+          vy: 70, life: 0, rot: 0, stuckT: 0,
+        });
+        this.sfx.fireDrop();
+        e.cooldown = spec.recover + Math.random() * 0.5;
+      }
+    } else if (!p.dead && e.cooldown <= 0 &&
+        Math.abs(dx) < spec.attackRange && p.y > e.y + 60) {
+      e.chargeT = spec.windup;
+      this.sfx.fireCharge();
+    }
+  }
+
+  // --- Bosses （大名 / 半蔵） -------------------------------------------------
   // Patterns: ① katana combo (2-3 slashes) ② dash slash ③ arrow rain
   // ④ ashigaru summon at 50% / 25% HP. Phase 2 (HP<=half): faster & keener.
   private updateBoss(dt: number) {
@@ -1358,7 +1911,9 @@ export class Game {
     }
 
     b.t -= dt;
-    switch (b.state) {
+    if (b.kind === "hanzo") {
+      this.hanzoStates(dt, dx, adx, dyB, pcx, bcx, facePlayer, speedMul);
+    } else switch (b.state) {
       case "intro": {
         b.vx = 0;
         facePlayer();
@@ -1523,6 +2078,7 @@ export class Game {
               state: "chase", t: 0, flash: 0, animT: 0, struck: false,
               grounded: false, cooldown: 0.8, leapCd: 0, aimAngle: Math.PI,
               retreating: false, turnCd: 0, summoned: true,
+              homeY: GROUND_Y, chargeT: 0,
             });
             this.totalEnemies++;
             this.burst(sx + 16, GROUND_Y - 40, "#9fb4c8", 16, 220);
@@ -1567,18 +2123,254 @@ export class Game {
     }
   }
 
+
+  /**
+   * Hanzo （半蔵） patterns, rotating so all of them appear:
+   * ① 鎖鎌 chain sickle thrown from range (telegraph line, reel back)
+   * ② 火遁の術 fireballs rain from the ceiling onto telegraphed spots,
+   *    igniting flame patches on the floor
+   * ③ big leap over/toward the player scattering kunai mid-air
+   * Close range: fast sickle slash combo. Phase 2 (HP<=half): faster
+   * movement, shorter windups, more fireballs / kunai.
+   */
+  private hanzoStates(
+    dt: number, dx: number, adx: number, dyB: number,
+    pcx: number, bcx: number, facePlayer: () => void, speedMul: number,
+  ) {
+    const b = this.boss;
+    const bs = this.level.boss;
+    if (!b || !bs) return;
+    const p = this.p;
+    switch (b.state) {
+      case "intro": {
+        b.vx = 0;
+        facePlayer();
+        if (b.t <= 0) { b.state = "chase"; b.t = 0.55; }
+        break;
+      }
+      case "chase": {
+        facePlayer();
+        if (adx <= 118 && dyB < 100 && b.grounded) {
+          b.comboLeft = b.phase2 ? 3 : 2;
+          b.attackStep = 0;
+          b.state = "windup";
+          b.t = b.phase2 ? 0.3 : 0.38;
+          b.vx = 0;
+        } else if (b.t <= 0 && b.grounded) {
+          b.pattern++;
+          // Rotate chain -> fire -> leap -> chain -> leap -> fire.
+          const cycle = ["chain", "fire", "leap", "chain", "leap", "fire"] as const;
+          let want = cycle[b.pattern % cycle.length] ?? "leap";
+          if (want === "chain" && adx < 175) want = "leap";
+          if (want === "chain") {
+            b.state = "chainWindup";
+            b.t = b.phase2 ? 0.46 : 0.58;
+            b.vx = 0;
+            this.sfx.chainWhirl();
+          } else if (want === "fire") {
+            b.state = "fireWindup";
+            b.t = b.phase2 ? 0.68 : 0.85;
+            b.vx = 0;
+            this.sfx.fireCharge();
+            this.sfx.drum();
+            // Telegraph zones appear at once; fire falls as the windup ends.
+            const zones = b.phase2 ? 7 : 5;
+            const spacing = 92;
+            const center = pcx + p.vx * 0.2;
+            this.rainZones = [];
+            for (let i = 0; i < zones; i++) {
+              const zx = center + (i - (zones - 1) / 2) * spacing;
+              this.rainZones.push({
+                x: Math.max(bs.arenaLeft + 60, Math.min(bs.arenaRight - 40, zx)),
+                t: b.t + 0.12 + (i % 3) * 0.14,
+                spawned: false, fire: true,
+              });
+            }
+            this.texts.push({
+              x: bcx, y: b.y - 36, text: "火遁の術!", color: "#ff9a66", life: 0,
+            });
+          } else {
+            b.state = "leapWindup";
+            b.t = b.phase2 ? 0.34 : 0.44;
+            b.vx = 0;
+          }
+        } else if (adx > 130) {
+          b.vx = b.dir * 208 * speedMul;
+        } else {
+          b.vx *= Math.pow(0.001, dt);
+        }
+        break;
+      }
+      case "windup": {
+        b.vx = 0;
+        if (b.t > 0.13) facePlayer();
+        if (b.t <= 0) {
+          b.state = "strike";
+          b.t = 0.18;
+          b.struck = false;
+          this.sfx.slash(b.attackStep);
+        }
+        break;
+      }
+      case "strike": {
+        b.vx = b.dir * 310 * speedMul;
+        if (!b.struck && adx < 122 && Math.sign(dx) === b.dir && dyB < 100) {
+          b.struck = true;
+          this.damagePlayer(bcx, 1);
+        }
+        if (b.t <= 0) {
+          b.comboLeft--;
+          b.attackStep++;
+          if (b.comboLeft > 0 && !p.dead) {
+            b.state = "windup";
+            b.t = b.phase2 ? 0.26 : 0.34;
+            b.vx = 0;
+          } else {
+            b.state = "recover";
+            b.t = b.phase2 ? 0.5 : 0.68;
+          }
+        }
+        break;
+      }
+      case "chainWindup": {
+        b.vx = 0;
+        facePlayer();
+        // Track early, lock the aim for the last moment so it can be dodged.
+        if (b.t > 0.15) {
+          b.aimAngle = Math.atan2(p.y + p.h * 0.45 - (b.y + 30), dx);
+        }
+        if (b.t <= 0) {
+          b.state = "chain";
+          b.t = 1.8;
+          const speed = 830;
+          this.chain = {
+            x: bcx + b.dir * 26, y: b.y + 30,
+            vx: Math.cos(b.aimAngle) * speed,
+            vy: Math.sin(b.aimAngle) * speed,
+            state: "extend", dist: 0, struck: false,
+          };
+          this.sfx.chainThrow();
+          this.texts.push({
+            x: bcx, y: b.y - 36, text: "鎖鎌!", color: "#ffb3a0", life: 0,
+          });
+        }
+        break;
+      }
+      case "chain": {
+        b.vx = 0;
+        facePlayer();
+        if (b.t <= 0 && this.chain) this.chain.state = "return";
+        if (!this.chain) {
+          b.state = "recover";
+          b.t = b.phase2 ? 0.45 : 0.6;
+        }
+        break;
+      }
+      case "fireWindup": {
+        b.vx = 0;
+        facePlayer();
+        if (b.t <= 0) {
+          b.state = "recover";
+          b.t = b.phase2 ? 0.75 : 0.95;
+        }
+        break;
+      }
+      case "leapWindup": {
+        b.vx = 0;
+        facePlayer();
+        if (b.t <= 0) {
+          // Big leap toward (and over) the player; bounce off the arena
+          // edge instead of landing in the gate.
+          let leapDir = dx >= 0 ? 1 : -1;
+          const landX = bcx + leapDir * 330;
+          if (landX < bs.arenaLeft + 90 || landX > bs.arenaRight - 70) {
+            leapDir = (leapDir * -1) as 1 | -1;
+          }
+          b.dir = leapDir as 1 | -1;
+          b.state = "leap";
+          b.t = 1.4;
+          b.leapThrown = false;
+          b.vx = leapDir * (b.phase2 ? 385 : 340);
+          b.vy = -905;
+          b.grounded = false;
+          this.sfx.leap();
+          this.burst(bcx, b.y + b.h - 4, "#9fb4c8", 12, 170);
+          this.texts.push({
+            x: bcx, y: b.y - 36, text: "クナイ散布!", color: "#ffb3a0", life: 0,
+          });
+        }
+        break;
+      }
+      case "leap": {
+        facePlayer();
+        // Scatter kunai in a fan toward the player near the apex.
+        if (!b.leapThrown && b.vy > -160) {
+          b.leapThrown = true;
+          const count = b.phase2 ? 7 : 5;
+          const base = Math.atan2(p.y + p.h * 0.45 - (b.y + 34), dx);
+          for (let i = 0; i < count; i++) {
+            const off = (i - (count - 1) / 2) * 0.21;
+            const ang = base + off;
+            const speed = 565;
+            this.projectiles.push({
+              kind: "kunai", x: bcx + b.dir * 18, y: b.y + 34,
+              vx: Math.cos(ang) * speed, vy: Math.sin(ang) * speed,
+              life: 0, rot: ang, stuckT: 0,
+            });
+          }
+          this.sfx.shuriken();
+        }
+        if ((b.grounded && b.t < 1.15) || b.t <= 0) {
+          b.state = "recover";
+          b.t = b.phase2 ? 0.48 : 0.64;
+          b.vx = 0;
+          this.burst(bcx, b.y + b.h - 4, "#d8c9a3", 9, 150);
+        }
+        break;
+      }
+      case "recover": {
+        b.vx *= Math.pow(0.001, dt);
+        if (b.t <= 0) {
+          b.state = "chase";
+          b.t = b.phase2 ? 0.42 : 0.62;
+        }
+        break;
+      }
+      case "stun": {
+        b.vx *= Math.pow(0.005, dt);
+        if (b.t <= 0) {
+          b.state = "chase";
+          b.t = 0.3;
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
   private updateRain(dt: number) {
     for (const z of this.rainZones) {
       if (z.spawned) continue;
       z.t -= dt;
       if (z.t <= 0) {
         z.spawned = true;
-        this.projectiles.push({
-          kind: "arrow", x: z.x, y: -26,
-          vx: (Math.random() - 0.5) * 36, vy: 690,
-          life: 0, rot: 0, stuckT: 0,
-        });
-        this.sfx.bowShoot();
+        if (z.fire) {
+          // Hanzo's 火遁: fireballs rain from the ceiling and ignite the floor.
+          this.projectiles.push({
+            kind: "fire", x: z.x, y: -26,
+            vx: (Math.random() - 0.5) * 30, vy: 540,
+            life: 0, rot: 0, stuckT: 0,
+          });
+          this.sfx.fireDrop();
+        } else {
+          this.projectiles.push({
+            kind: "arrow", x: z.x, y: -26,
+            vx: (Math.random() - 0.5) * 36, vy: 690,
+            life: 0, rot: 0, stuckT: 0,
+          });
+          this.sfx.bowShoot();
+        }
       }
     }
     this.rainZones = this.rainZones.filter((z) => !z.spawned);
@@ -1762,13 +2554,19 @@ export class Game {
 
   private drawBackground() {
     const ctx = this.ctx;
-    if (this.useCanvasArt) {
+    if (this.graphicsMode === "canvas") {
       drawCanvasBackground(ctx, this.camX, VIEW_W, VIEW_H, GROUND_Y, performance.now() / 1000, this.level.theme);
       this.dimBackgroundVeil();
       return;
     }
     const sky = ctx.createLinearGradient(0, 0, 0, VIEW_H);
-    if (this.level.theme === "tenshu") {
+    if (this.level.theme === "karakuri") {
+      // Sprite mode has no mansion backdrop art: dim wooden gradient plus
+      // the canvas-drawn gears / lamps decor carry the interior feel.
+      sky.addColorStop(0, "#4a3a2c");
+      sky.addColorStop(0.55, "#5d4a36");
+      sky.addColorStop(1, "#3e3023");
+    } else if (this.level.theme === "tenshu") {
       sky.addColorStop(0, "#e9dcc0");
       sky.addColorStop(0.55, "#f2e7cd");
       sky.addColorStop(1, "#e2d0ab");
@@ -1787,6 +2585,18 @@ export class Game {
     }
     ctx.fillStyle = sky;
     ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+    if (this.level.theme === "karakuri") {
+      // Indoor sprite-mode backdrop: beams + pillars silhouettes.
+      ctx.fillStyle = "rgba(40,28,16,0.85)";
+      ctx.fillRect(0, 0, VIEW_W, 40);
+      const span = 330;
+      const off = -((this.camX * 0.72) % span);
+      for (let x = off - span; x < VIEW_W + span; x += span) {
+        ctx.fillRect(x + 30, 30, 32, GROUND_Y - 30);
+      }
+      this.dimBackgroundVeil();
+      return;
+    }
     // Sun
     ctx.fillStyle = "#f6d67c";
     ctx.beginPath(); ctx.arc(828, 82, 34, 0, Math.PI * 2); ctx.fill();
@@ -1847,11 +2657,12 @@ export class Game {
     const viewL = this.camX - 80;
     const viewR = this.camX + VIEW_W + 80;
 
-    const canvasMode = this.useCanvasArt;
+    const canvasMode = this.graphicsMode === "canvas";
     const nowSec = performance.now() / 1000;
 
     // Goal castle backdrop (not in the bamboo grove)
-    if (this.level.theme !== "bamboo" && this.level.theme !== "tenshu") {
+    if (this.level.theme !== "bamboo" && this.level.theme !== "tenshu" &&
+        this.level.theme !== "karakuri" && this.level.goalKind !== "gate") {
       const gx0 = this.level.goalX + 4 * TILE;
       const gy = this.level.goalY;
       if (canvasMode) {
@@ -1877,7 +2688,7 @@ export class Game {
       if (canvasMode) {
         drawDecorCanvas(ctx, d.name, d.x, d.y, d.h, d.flip ?? false, nowSec + d.x * 0.01);
       } else if (["bamboo", "yagura", "andon", "shokudai", "kakejiku", "katanakake",
-        "yoroi", "byobu", "bundai", "bonsai", "chaki", "hibachi", "fusuma"].includes(d.name)) {
+        "yoroi", "byobu", "bundai", "bonsai", "chaki", "hibachi", "fusuma", "gear"].includes(d.name)) {
         // Canvas-only props, drawn the same way in sprite mode.
         drawDecorCanvas(ctx, d.name, d.x, d.y, d.h, d.flip ?? false, nowSec + d.x * 0.01);
       } else {
@@ -1892,6 +2703,8 @@ export class Game {
       if (canvasMode) {
         if ((s.kind === "ground" || s.kind === "stone") && this.level.theme === "tenshu" && s.y >= GROUND_Y - 4)
           drawTatamiCanvas(ctx, s.x, s.y, s.w, s.h);
+        else if ((s.kind === "ground" || s.kind === "stone") && this.level.theme === "karakuri")
+          drawWoodFloorCanvas(ctx, s.x, s.y, s.w, s.h);
         else if (s.kind === "ground" || s.kind === "stone") drawGroundCanvas(ctx, s, this.camX, VIEW_W, nowSec);
         else if (s.kind === "roof") drawRoofCanvas(ctx, s.x, s.y, s.w, s.h);
         else if (s.kind === "crate") drawCrateCanvas(ctx, s.x, s.y, s.w, s.h);
@@ -1902,6 +2715,8 @@ export class Game {
       // Roofs use the canvas tile drawing in both modes (like the yagura),
       // so the roof reads as 瓦 resting on the white backdrop wall.
       if (s.kind === "roof") drawRoofCanvas(ctx, s.x, s.y, s.w, s.h);
+      else if ((s.kind === "ground" || s.kind === "stone") && this.level.theme === "karakuri")
+        drawWoodFloorCanvas(ctx, s.x, s.y, s.w, s.h);
       else if (s.kind === "ground" || s.kind === "stone") this.drawTiles(s);
       else if (s.kind === "platform" && s.style === "bridge") drawPlatformCanvas(ctx, s.x, s.y, s.w, s.style);
       // Front-facing crate: drawn exactly at the solid's size so its flat
@@ -1938,9 +2753,60 @@ export class Game {
       }
     }
 
-    // Goal marker
+    // Dynamic platforms （落ちる床 / 動く床）
+    for (const d of this.dynPlatforms) {
+      if (d.x + d.def.w < viewL || d.x > viewR) continue;
+      if (d.state === "gone") continue;
+      const shakeX = d.state === "shaking"
+        ? (Math.random() - 0.5) * 5 * (1 - Math.max(0, d.t) / 0.55) : 0;
+      drawDynPlatformCanvas(
+        ctx, d.x + shakeX, d.y, d.def.w, d.def.kind,
+        d.state === "ghost" ? "ghost" : d.state, nowSec,
+      );
+    }
+
+    // Ground flame patches (spread along the floor, then burn out;
+    // spreadL/spreadR are clamped to the floor span, so no tongues
+    // burn past a floor edge or over a pit)
+    for (const f of this.flames) {
+      if (f.x + f.spreadR < viewL || f.x - f.spreadL > viewR) continue;
+      const fade = Math.min(1, (f.life - f.t) / 0.5);
+      const burnW = f.spreadL + f.spreadR;
+      ctx.save();
+      ctx.globalAlpha = 0.35 * fade;
+      ctx.fillStyle = "#e67e22";
+      ctx.beginPath();
+      ctx.ellipse(f.x - f.spreadL + burnW / 2, f.y - 3, Math.max(1, burnW / 2), 9, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = fade;
+      const n = Math.max(2, Math.floor(burnW / 26));
+      for (let i = 0; i <= n; i++) {
+        const fx = f.x - f.spreadL + (burnW * i) / n;
+        const fh = 0.75 + Math.sin(nowSec * 13 + fx * 0.14) * 0.3;
+        // Layered flame tongues
+        for (const [color, w, hgt] of [
+          ["rgba(230,110,40,0.92)", 11, 34],
+          ["rgba(245,166,35,0.95)", 7.5, 24],
+          ["rgba(253,224,130,0.98)", 4, 14],
+        ] as const) {
+          ctx.fillStyle = color;
+          ctx.beginPath();
+          ctx.moveTo(fx - w, f.y);
+          ctx.quadraticCurveTo(fx - w * 0.6, f.y - hgt * fh * 0.55, fx + Math.sin(nowSec * 9 + fx) * 3, f.y - hgt * fh);
+          ctx.quadraticCurveTo(fx + w * 0.6, f.y - hgt * fh * 0.55, fx + w, f.y);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+
+    // Goal marker: gate with blinking doorway (karakuri) or the flag.
     const gx = this.level.goalX;
     const gy = this.level.goalY;
+    if (this.level.goalKind === "gate") {
+      drawGoalGateCanvas(ctx, gx, gy, this.goalOpenT, nowSec, this.remainingEnemies());
+    } else {
     ctx.fillStyle = "rgba(192,57,43,0.9)";
     ctx.fillRect(gx, gy - 150, 4, 150);
     ctx.beginPath();
@@ -1954,6 +2820,7 @@ export class Game {
     ctx.font = "bold 20px 'Hiragino Mincho ProN', 'Yu Mincho', serif";
     ctx.textAlign = "center";
     ctx.fillText("ゴール", gx + 26, gy - 162);
+    }
 
     // Arena gates (closed during the boss fight)
     for (const g of this.gateSolids) {
@@ -1982,7 +2849,8 @@ export class Game {
       if (z.x < viewL || z.x > viewR) continue;
       const pulse = 0.55 + Math.sin(performance.now() / 70) * 0.3;
       ctx.save();
-      ctx.strokeStyle = `rgba(230,40,30,${pulse})`;
+      ctx.strokeStyle = z.fire
+        ? `rgba(245,130,30,${pulse})` : `rgba(230,40,30,${pulse})`;
       ctx.lineWidth = 2.4;
       ctx.setLineDash([6, 6]);
       ctx.beginPath();
@@ -1993,7 +2861,8 @@ export class Game {
       ctx.beginPath();
       ctx.ellipse(z.x, GROUND_Y - 4, 26, 8, 0, 0, Math.PI * 2);
       ctx.stroke();
-      ctx.fillStyle = `rgba(230,40,30,${pulse * 0.35})`;
+      ctx.fillStyle = z.fire
+        ? `rgba(245,130,30,${pulse * 0.4})` : `rgba(230,40,30,${pulse * 0.35})`;
       ctx.fill();
       ctx.restore();
     }
@@ -2016,7 +2885,13 @@ export class Game {
     for (const pt of this.particles) {
       ctx.globalAlpha = 1 - pt.life / pt.maxLife;
       ctx.fillStyle = pt.color;
-      ctx.fillRect(pt.x - pt.size / 2, pt.y - pt.size / 2, pt.size, pt.size);
+      if (pt.round) {
+        // Smoke puff: grows as it fades.
+        const r = (pt.size / 2) * (1 + (pt.life / pt.maxLife) * 0.9);
+        ctx.beginPath(); ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2); ctx.fill();
+      } else {
+        ctx.fillRect(pt.x - pt.size / 2, pt.y - pt.size / 2, pt.size, pt.size);
+      }
     }
     ctx.globalAlpha = 1;
     ctx.font = "bold 19px 'Hiragino Kaku Gothic ProN', sans-serif";
@@ -2104,6 +2979,46 @@ export class Game {
         ctx.beginPath(); ctx.arc(0, 0, 3.6, 0, Math.PI * 2); ctx.fill();
         ctx.fillStyle = "rgba(255,255,255,0.75)";
         ctx.beginPath(); ctx.arc(-1, -1.2, 1.3, 0, Math.PI * 2); ctx.fill();
+      } else if (pr.kind === "kunai") {
+        const ang = Math.atan2(pr.vy, pr.vx);
+        ctx.rotate(ang);
+        ctx.fillStyle = "#dfe7ee";
+        ctx.strokeStyle = "#26303f";
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(16, 0); ctx.lineTo(2, -4); ctx.lineTo(-6, 0); ctx.lineTo(2, 4);
+        ctx.closePath(); ctx.fill(); ctx.stroke();
+        ctx.strokeStyle = "#3c3f45";
+        ctx.lineWidth = 3;
+        ctx.beginPath(); ctx.moveTo(-6, 0); ctx.lineTo(-14, 0); ctx.stroke();
+        ctx.strokeStyle = "#c0392b";
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.moveTo(-14, 0);
+        ctx.quadraticCurveTo(-20, -5, -26, -3);
+        ctx.stroke();
+      } else if (pr.kind === "fire") {
+        const r = 13 + Math.sin(performance.now() / 40 + pr.x) * 2.4;
+        const glow = ctx.createRadialGradient(0, 0, 2, 0, 0, r * 2.4);
+        glow.addColorStop(0, "rgba(255,210,110,0.95)");
+        glow.addColorStop(0.45, "rgba(245,140,40,0.75)");
+        glow.addColorStop(1, "rgba(230,90,30,0)");
+        ctx.fillStyle = glow;
+        ctx.fillRect(-r * 2.4, -r * 2.4, r * 4.8, r * 4.8);
+        for (const [color, w, hgt] of [
+          ["rgba(230,110,40,0.95)", 11, 30],
+          ["rgba(245,166,35,0.98)", 7.5, 21],
+          ["rgba(253,224,130,0.98)", 4, 12],
+        ] as const) {
+          ctx.fillStyle = color;
+          ctx.beginPath();
+          ctx.moveTo(-w, 8);
+          ctx.quadraticCurveTo(-w * 0.6, -hgt * 0.4, Math.sin(performance.now() / 60 + pr.y) * 3, -hgt);
+          ctx.quadraticCurveTo(w * 0.6, -hgt * 0.4, w, 8);
+          ctx.quadraticCurveTo(0, 13, -w, 8);
+          ctx.closePath();
+          ctx.fill();
+        }
       } else {
         // shuriken: spinning 4-point star
         ctx.rotate(pr.rot);
@@ -2172,18 +3087,29 @@ export class Game {
   }
 
   private drawEnemy(e: Enemy) {
+    // A defeated kite ninja vanishes in smoke (see damageEnemy):
+    // neither the body nor the kite is drawn ever again.
+    if (e.kind === "kite" && e.state === "dead") return;
     const ctx = this.ctx;
     const cx = e.x + e.w / 2;
     const bottom = e.y + e.h;
     const spec = ENEMY_TYPES[e.kind];
     this.drawTelegraph(e);
 
-    if (this.useCanvasArt) {
+    if (e.kind === "kite") {
+      // Canvas-drawn in both modes (no sprite-sheet equivalent).
+      drawKiteNinjaCanvas(ctx, {
+        cx, bottom, dir: e.dir, state: e.state, animT: e.animT,
+        vx: e.vx, vy: e.vy, flash: e.flash > 0,
+        time: performance.now() / 1000,
+        charge: e.chargeT > 0 ? 1 - e.chargeT / ENEMY_TYPES.kite.windup : 0,
+      });
+    } else if (this.graphicsMode === "canvas") {
       drawEnemyCanvas(ctx, {
         cx, bottom, dir: e.dir, state: e.state, stateT: e.t,
         animT: e.animT, vx: e.vx, vy: e.vy, flash: e.flash > 0,
         windup: e.state === "windup", time: performance.now() / 1000,
-        kind: e.kind,
+        kind: e.kind as Exclude<EnemyKind, "kite">,
         aim: e.dir > 0 ? e.aimAngle : Math.PI - e.aimAngle,
         reload: e.kind === "gun" && e.state === "recover"
           ? 1 - Math.max(0, e.t) / spec.recover : -1,
@@ -2304,7 +3230,7 @@ export class Game {
     const blink = p.invincible > 0 && !p.dead && Math.floor(performance.now() / 90) % 2 === 0;
     const alpha = blink ? 0.35 : 1;
 
-    if (this.useCanvasArt) {
+    if (this.graphicsMode === "canvas") {
       drawPlayerCanvas(ctx, {
         cx, bottom: bottom + 2, dir: p.dir, anim: p.anim, animT: p.animT,
         vx: p.vx, vy: p.vy, attackStage: p.attackStage, attackT: p.attackT,
@@ -2540,6 +3466,57 @@ export class Game {
     const ctx = this.ctx;
     const cx = b.x + b.w / 2;
     const bottom = b.y + b.h;
+    // Hanzo chain-sickle telegraph: dashed aim line while whirling.
+    if (b.kind === "hanzo" && b.state === "chainWindup") {
+      const now = performance.now() / 1000;
+      const locked = b.t <= 0.15;
+      ctx.save();
+      ctx.strokeStyle = locked
+        ? `rgba(230,40,30,${0.8 + Math.sin(now * 26) * 0.2})`
+        : "rgba(230,90,60,0.45)";
+      ctx.lineWidth = locked ? 2.6 : 1.8;
+      ctx.setLineDash([8, 7]);
+      ctx.beginPath();
+      ctx.moveTo(cx + b.dir * 26, b.y + 30);
+      ctx.lineTo(
+        cx + b.dir * 26 + Math.cos(b.aimAngle) * 480,
+        b.y + 30 + Math.sin(b.aimAngle) * 480,
+      );
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+    // Chain + sickle in flight (world-space entity).
+    if (this.chain) {
+      const ch = this.chain;
+      const hx = cx + b.dir * 26;
+      const hy = b.y + 30;
+      ctx.save();
+      ctx.strokeStyle = "rgba(154,164,178,0.95)";
+      ctx.lineWidth = 3;
+      ctx.setLineDash([7, 5]);
+      ctx.beginPath();
+      ctx.moveTo(hx, hy);
+      const sag = Math.min(46, Math.hypot(ch.x - hx, ch.y - hy) * 0.12);
+      ctx.quadraticCurveTo((hx + ch.x) / 2, (hy + ch.y) / 2 + sag, ch.x, ch.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      // Sickle blade at the chain end
+      const ang = Math.atan2(ch.vy, ch.vx);
+      ctx.translate(ch.x, ch.y);
+      ctx.rotate(ch.state === "extend" ? ang : ang + Math.PI);
+      ctx.strokeStyle = "#5d4023";
+      ctx.lineWidth = 4.4;
+      ctx.lineCap = "round";
+      ctx.beginPath(); ctx.moveTo(-14, 6); ctx.lineTo(2, -2); ctx.stroke();
+      ctx.strokeStyle = "#dfe7ee";
+      ctx.lineWidth = 5.4;
+      ctx.beginPath();
+      ctx.moveTo(2, -2);
+      ctx.quadraticCurveTo(22, -14, 34, 2);
+      ctx.stroke();
+      ctx.restore();
+    }
     // Dash telegraph: red line along the charge path
     if (b.state === "dashWindup") {
       const now = performance.now() / 1000;
@@ -2554,7 +3531,15 @@ export class Game {
       ctx.setLineDash([]);
       ctx.restore();
     }
-    if (this.useCanvasArt) {
+    if (b.kind === "hanzo") {
+      // Canvas-drawn in both modes (no sprite-sheet equivalent).
+      drawHanzoCanvas(ctx, {
+        cx, bottom, dir: b.dir, state: b.state, stateT: b.t,
+        animT: b.animT, vx: b.vx, flash: b.flash > 0,
+        phase2: b.phase2, time: performance.now() / 1000,
+        attackStep: b.attackStep,
+      });
+    } else if (this.graphicsMode === "canvas") {
       drawBossCanvas(ctx, {
         cx, bottom, dir: b.dir, state: b.state, stateT: b.t,
         animT: b.animT, vx: b.vx, flash: b.flash > 0,
@@ -2593,7 +3578,8 @@ export class Game {
         ctx.restore();
       }
     }
-    if (b.state === "windup" || b.state === "dashWindup" || b.state === "rainWindup") {
+    if (b.state === "windup" || b.state === "dashWindup" || b.state === "rainWindup" ||
+        b.state === "chainWindup" || b.state === "fireWindup" || b.state === "leapWindup") {
       ctx.fillStyle = "#c0392b";
       ctx.font = "bold 30px sans-serif";
       ctx.textAlign = "center";
@@ -2622,7 +3608,7 @@ export class Game {
       ctx.textAlign = "center";
       ctx.fillStyle = "#f5efe0";
       ctx.font = "bold 21px 'Hiragino Mincho ProN', 'Yu Mincho', serif";
-      ctx.fillText("天守閣 最上階", VIEW_W / 2, VIEW_H * 0.3 + 38);
+      ctx.fillText(this.level.boss?.intro ?? "決戦", VIEW_W / 2, VIEW_H * 0.3 + 38);
       ctx.font = "bold 44px 'Hiragino Mincho ProN', 'Yu Mincho', serif";
       ctx.fillStyle = "#ffb3a0";
       ctx.fillText(b.name, VIEW_W / 2, VIEW_H * 0.3 + 86);

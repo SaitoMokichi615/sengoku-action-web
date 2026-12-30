@@ -29,7 +29,7 @@ const COMBO_LABEL: Record<WeaponKind, string[]> = {
 const ATTACK_GLYPH: Record<WeaponKind, string> = {
   katana: "斬", spear: "突", gun: "撃", bomb: "投",
 };
-const THEME_LABEL: Record<Theme, string> = { town: "城下", bamboo: "竹林", castle: "城郭" };
+const THEME_LABEL: Record<Theme, string> = { town: "城下", bamboo: "竹林", castle: "城郭", karakuri: "屋敷" };
 
 /** Small hand-drawn SVG icon per weapon (no image assets). */
 function WeaponIcon({ weapon }: { weapon: WeaponKind }) {
@@ -129,7 +129,7 @@ function WeaponSelect({
     </div>
   );
 }
-const STAGE_IDS: PresetStageId[] = ["stage1", "stage2", "stage3", "stage4"];
+const STAGE_IDS: PresetStageId[] = ["stage1", "stage2", "stage3", "stage4", "stage5"];
 
 
 type Current =
@@ -152,7 +152,7 @@ export function App() {
     hp: 5, maxHp: 5, kills: 0, totalEnemies: 13, timeMs: 0, combo: 0,
     weapon: "katana",
     cooldownReady: { katana: 1, spear: 1, gun: 1, bomb: 1 },
-    boss: null,
+    boss: null, gateLocked: false, remainingEnemies: 0,
   });
   const [result, setResult] = useState<{ timeMs: number; kills: number; isBest?: boolean } | null>(null);
   const [volume, setVolume] = useState(0.7);
@@ -162,10 +162,6 @@ export function App() {
   // autoplay before the first interaction, so until this flips true the
   // title screen shows a small "tap for BGM" hint (never while muted).
   const [bgmPlaying, setBgmPlaying] = useState(false);
-  // Standalone edition: if the BGM files under assets/media/ have not
-  // been uploaded yet, the title track reports unavailable and the
-  // "tap for BGM" hint is hidden instead of promising sound forever.
-  const [bgmUnavailable, setBgmUnavailable] = useState(false);
   const [graphicsMode, setGraphicsMode] = useState<GraphicsMode>("canvas");
   const [current, setCurrent] = useState<Current>({ kind: "preset", stageId: "stage1" });
   const [notice, setNotice] = useState("");
@@ -279,9 +275,6 @@ export function App() {
     // inside the tap handler.
     if (bgmRef.current) {
       bgmRef.current.onPlayingChange = setBgmPlaying;
-      bgmRef.current.onUnavailableChange = (key, unavailable) => {
-        if (key === "title") setBgmUnavailable(unavailable);
-      };
       setBgmPlaying(bgmRef.current.isPlaying());
     }
     bgmRef.current?.play("title");
@@ -490,13 +483,15 @@ export function App() {
   });
 
   const records = state.data;
-  const unlockedStage = records?.unlockedStage ?? 1;
+  // Playable stages are not always a prefix: the castle stage stays open
+  // for players who unlocked it before the karakuri stage was inserted.
+  const unlockedStages = new Set<PresetStageId>(records?.unlockedStages ?? ["stage1"]);
   const playing = phase === "playing";
   const currentLabel = current.kind === "preset"
     ? presetStage(current.stageId).name
     : `${current.testPlay ? "テストプレイ: " : ""}${current.name}`;
   const nextStageId: PresetStageId | null =
-    current.kind === "preset" && current.stageId !== "stage4"
+    current.kind === "preset"
       ? STAGE_IDS[STAGE_IDS.indexOf(current.stageId) + 1] ?? null
       : null;
 
@@ -605,6 +600,12 @@ export function App() {
               <span className="shrink-0 rounded-lg bg-white/10 px-2 py-1 text-xs font-semibold tabular-nums ring-1 ring-white/15 sm:px-2.5 sm:text-sm">
                 撃破 {hud.kills}/{hud.totalEnemies}
               </span>
+              {hud.gateLocked && (
+                <span className="shrink-0 rounded-lg bg-[#7a3324] px-2 py-1 text-xs font-bold tabular-nums ring-1 ring-[#ffb3a0]/50 sm:px-2.5 sm:text-sm"
+                  aria-label={`門は閉まっています。残り敵${hud.remainingEnemies}体`}>
+                  門 残り{hud.remainingEnemies}体
+                </span>
+              )}
               <span className="shrink-0 rounded-lg bg-white/10 px-2 py-1 text-xs font-semibold tabular-nums ring-1 ring-white/15 sm:px-2.5 sm:text-sm">
                 {fmtTime(hud.timeMs)}
               </span>
@@ -646,11 +647,15 @@ export function App() {
         </div>
       )}
 
-      {/* Bottom black band: touch controls (side margins in short landscape) */}
-      <div className="game-controls pb-safe">
+      {/* Touch controls directly under the weapon bar (side margins in
+          short landscape). The stage + weapon bar + controls form one
+          block centred in the black letterbox, so the buttons sit well
+          above the phone's bottom system bar; see theme.css. */}
+      <div className="game-controls">
         {playing && !paused ? (
           <>
-            <div className="flex gap-2.5 sm:gap-3">
+            {/* Wide gap between ◀ and ▶ so a thumb can't hit both. */}
+            <div className="move-cluster flex gap-6 sm:gap-7">
               <button
                 type="button" aria-label="左へ移動"
                 className="touch-btn flex touch-none select-none h-[4.5rem] w-[4.5rem] items-center justify-center rounded-full bg-[#1e3a5f] text-2xl text-white ring-2 ring-white/40 active:bg-[#2a4d7d] sm:h-20 sm:w-20"
@@ -729,6 +734,11 @@ export function App() {
         )}
       </div>
 
+      {/* Bottom black band below the controls: takes the same share of
+          the leftover height as the band above the stage, which is what
+          lifts the controller clear of the bottom system bar. */}
+      <div className="game-bottom-spacer" aria-hidden="true" />
+
       {/* Pause overlay */}
       {playing && paused && (
         <div className="fixed inset-0 z-10 flex items-center justify-center overflow-y-auto bg-black/60 p-3">
@@ -786,7 +796,7 @@ export function App() {
               {/* Autoplay is refused before the first interaction; any tap
                   anywhere starts the BGM. Hidden while muted / volume 0,
                   and once playback actually begins. */}
-              {!bgmPlaying && !bgmUnavailable && !muted && volume > 0 && bgmVolume > 0 && !state.isLoading && (
+              {!bgmPlaying && !muted && volume > 0 && bgmVolume > 0 && !state.isLoading && (
                 <p aria-live="polite"
                   className="pointer-events-none mx-auto mt-2 w-fit rounded-full bg-[#1e3a5f]/10 px-3 py-1 text-center text-[11px] font-semibold text-[#1e3a5f] ring-1 ring-[#1e3a5f]/20">
                   ♪ 画面をタップするとBGMが流れます
@@ -810,7 +820,7 @@ export function App() {
               <div className="mt-4 grid gap-2.5 sm:grid-cols-2">
                 {PRESET_STAGES.map((stage, i) => {
                   const stageId = STAGE_IDS[i]!;
-                  const locked = i + 1 > unlockedStage;
+                  const locked = !unlockedStages.has(stageId);
                   const rec = records?.stages[stageId];
                   return (
                     <button
@@ -839,7 +849,8 @@ export function App() {
                           : stage.subtitle}
                       </span>
                       <span className="mt-1.5 block text-[11px] font-semibold text-[#6b5d43]">
-                        敵{stage.spawns.length}体{stage.boss ? "＋大名" : ""}
+                        敵{stage.spawns.length}体{stage.boss ? `＋${stage.boss.name}` : ""}
+                        {stage.goalKind === "gate" ? "・全敵撃破で門が開く" : ""}
                         {rec && rec.clearCount > 0 && (
                           <>　ベスト {rec.bestTimeMs !== null ? fmtTime(rec.bestTimeMs) : "—"}
                             ・最大撃破{rec.bestKills}体・クリア{rec.clearCount}回</>
@@ -868,7 +879,7 @@ export function App() {
                 <ul className="mt-2 space-y-2">
                   {customStages.data!.stages.map((row) => {
                     const enemies = Object.values(row.cells).filter((k) =>
-                      ["ashigaru", "spear", "bow", "gun", "ninja"].includes(k)).length;
+                      ["ashigaru", "spear", "bow", "gun", "ninja", "kite"].includes(k)).length;
                     return (
                       <li key={row.id}
                         className="flex flex-wrap items-center gap-2 rounded-xl bg-white/70 px-3 py-2.5 ring-1 ring-[#d8c9a3]">
@@ -940,7 +951,8 @@ export function App() {
                 </div>
                 <p className="mt-1.5 leading-relaxed">
                   弾薬は無限。切替は空中でも即時で、カスタムステージでも全武器が使えます。
-                  ステージ4の大名は、槍で間合いを取り、鉄砲と爆弾で削り、刀で斬り込むのが有効です。
+                  ステージ5の大名は、槍で間合いを取り、鉄砲と爆弾で削り、刀で斬り込むのが有効です。
+                  ステージ3のからくり屋敷は、全ての敵を倒すまでゴール門が開きません。倒し残したら引き返して探しましょう。
                 </p>
               </details>
               <details className="mt-3 text-xs text-[#6b5d43] sm:text-sm">
@@ -951,6 +963,9 @@ export function App() {
                   <p><b className="text-[#7a3324]">鉄砲足軽</b> 赤い照準線が出たら跳ぶ・隠れる</p>
                   <p><b className="text-[#232946]">忍者</b> 手裏剣＋後方跳躍。追い詰めて斬る</p>
                   <p><b className="text-[#5b2a6e]">大名（ボス）</b> 連続斬り・突進斬り・矢の雨・足軽召喚。HP半分で凶暴化</p>
+                  <p><b className="text-[#232946]">凧忍者</b> 凧で飛び、炎を落とす。床の炎は横に広がるので離れる。鉄砲・爆弾・ジャンプ斬りで撃墜</p>
+                  <p><b className="text-[#7a3324]">半蔵（ボス）</b> 火遁の術（火球の雨）・鎖鎌（赤い線が予兆）・跳躍クナイ散布。HP半分で高速化</p>
+                  <p><b className="text-[#6d4a26]">からくり仕掛け</b> ひび割れた床は乗ると震えて落ちる（しばらくで復活）。歯車付きの床は往復して運んでくれる</p>
                 </div>
                 <p className="mt-1.5 leading-relaxed">
                   「!」が攻撃の合図。矢と手裏剣は刀と槍で斬り落とせますが、鉄砲の弾は斬れません。大名の突進は赤い線、矢の雨は赤い落下マーカーが予兆です。

@@ -68,11 +68,15 @@
 
 /* ---------------------------------------------------------------------------
    Game letterbox layout.
-   Portrait / desktop: black band on top (HUD), 16:9 stage at full width,
-   black band below holding the touch buttons — buttons never overlap the
-   stage. Short landscape (phones held sideways): the stage shrinks just
-   enough to leave black margins on both sides and the button clusters move
-   into those side margins, vertically centred.
+   Portrait / desktop: black band on top (HUD), then the 16:9 stage with
+   the weapon bar and touch buttons directly beneath it — the three form
+   one block centred in the leftover height, so the black band below the
+   buttons is as tall as the band above the stage and the buttons stay
+   well clear of the phone's bottom system bar (back / home / Muse tab
+   bar) without ever overlapping the stage. Short landscape (phones held
+   sideways): the stage shrinks just enough to leave black margins on
+   both sides and the button clusters move into those side margins,
+   vertically centred.
    --------------------------------------------------------------------------- */
 .game-shell {
   position: relative;
@@ -113,28 +117,45 @@
 }
 .game-stage-wrap {
   position: relative;
+  /* Grows by the same share as .game-bottom-spacer, and the frame sits
+     at the bottom of this band, flush above the weapon bar. */
   flex: 1 1 auto;
-  min-height: 0;
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   justify-content: center;
   background: #000;
 }
 .game-frame {
   position: relative;
   aspect-ratio: 16 / 9;
-  /* Reserve top HUD band (~48px) + weapon bar (~72px) + control band (~120px). */
-  width: min(100%, 72rem, calc((100dvh - 240px) * 16 / 9));
+  /* Reserve the HUD band (~52px) + weapon bar (~74px) + control band
+     (~96px) + ~114px of black split evenly above the stage and below
+     the buttons, so even on height-constrained screens the buttons end
+     ~65px above the bottom edge. Portrait phones are width-constrained
+     instead: the stage takes the full width and the much larger
+     leftover height splits the same way, putting the buttons well over
+     100px above the bottom edge (more on taller phones). */
+  width: min(100%, 72rem, calc((100dvh - 336px) * 16 / 9));
   max-height: 100%;
 }
-/* Weapon radio bar between the stage and the controller buttons. */
+@media (max-width: 820px) {
+  .game-frame {
+    /* Narrow screens are the touch ones: reserve more height so that
+       even a short viewport keeps the buttons ~95px above the bottom
+       edge, clear of the system bar. Full-width portrait phones never
+       reach this limit. */
+    width: min(100%, calc((100dvh - 398px) * 16 / 9));
+  }
+}
+/* Weapon radio bar between the stage and the controller buttons; it
+   moves up together with them, directly under the stage. */
 .weapon-bar {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 0.75rem;
-  padding: 0.375rem 1rem 0.25rem;
+  padding: 0.625rem 1rem 0.375rem;
   background: #000;
 }
 .weapon-bar button {
@@ -142,18 +163,42 @@
 }
 .game-controls {
   flex: 0 0 auto;
-  min-height: 7.25rem;
+  min-height: 6rem;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
-  padding: 0.5rem 1rem;
+  /* Slim side padding leaves room for the widened ◀ ▶ gap on narrow
+     phones; the lift off the bottom system bar comes from
+     .game-bottom-spacer below, not from padding here. */
+  padding: 0.375rem 0.75rem 0.5rem;
+  background: #000;
+}
+/* Black band under the controls. Flexes equally with .game-stage-wrap
+   so the stage + weapon bar + controls block stays centred; the
+   minimum keeps the safe-area inset (plus a fixed margin for Android,
+   where the inset reads 0) clear even when height is tight. */
+.game-bottom-spacer {
+  flex: 1 1 0;
+  min-height: calc(3rem + var(--twsa-safe-area-inset-bottom, 0px));
   background: #000;
 }
 @media (orientation: landscape) and (max-height: 540px) {
+  .game-stage-wrap {
+    /* Side-margin layout: centre the stage again (no block to lift). */
+    align-items: center;
+  }
+  .game-bottom-spacer {
+    display: none;
+  }
   .game-frame {
     /* Leave >=82px black margins on both sides for the button clusters. */
     width: min(calc(100vw - 164px), calc((100dvh - 52px) * 16 / 9));
+  }
+  .game-controls .move-cluster {
+    /* Keep the portrait ◀ ▶ widening out of the side margins, where
+       the extra width would push ▶ further over the stage. */
+    gap: 0.625rem;
   }
   .game-controls {
     position: absolute;
@@ -182,11 +227,11 @@
     display: none;
   }
   /* Weapon icons overlay the bottom-centre black margin, clear of the
-     side button clusters. */
+     side button clusters and lifted off the bottom system bar. */
   .weapon-bar {
     position: absolute;
     left: 50%;
-    bottom: 0.375rem;
+    bottom: calc(1.25rem + var(--twsa-safe-area-inset-bottom, 0px));
     transform: translateX(-50%);
     z-index: 5;
     padding: 0.25rem 0.5rem;

@@ -37,22 +37,25 @@ const stage1Url = "assets/media/bgm-stage1.mp3";
 const stage2Url = "assets/media/bgm-stage2.mp3";
 const stage3Url = "assets/media/bgm-stage3.mp3";
 const stage4Url = "assets/media/bgm-stage4.mp3";
+const stage5Url = "assets/media/bgm-stage5.mp3";
 
-export type BgmKey = "title" | "stage1" | "stage2" | "stage3" | "stage4";
+export type BgmKey = "title" | "stage1" | "stage2" | "stage3" | "stage4" | "stage5";
 
 /** Custom stages reuse the BGM of the preset stage with the same theme. */
-export const BGM_FOR_THEME: Record<"town" | "bamboo" | "castle", BgmKey> = {
+export const BGM_FOR_THEME: Record<"town" | "bamboo" | "castle" | "karakuri", BgmKey> = {
   town: "stage1",
   bamboo: "stage2",
-  castle: "stage3",
+  karakuri: "stage3",
+  castle: "stage4",
 };
 
 const TRACKS: Record<BgmKey, string> = {
   title: titleUrl, // event03_土佐七色染布 (Tosa 7color dyecloth)
   stage1: stage1Url, // dungeon02_無限回廊 (Dream Corridor)
   stage2: stage2Url, // dungeon01_洞窟 (cave)
-  stage3: stage3Url, // event01_main title
-  stage4: stage4Url, // battle04_焼き討ち (Burned down)
+  stage3: stage3Url, // battle03_月下 (under the moonlight) — karakuri mansion
+  stage4: stage4Url, // event01_main title — castle (was stage3 before insert)
+  stage5: stage5Url, // battle04_焼き討ち (Burned down) — tenshu (was stage4)
 };
 
 const FADE_IN_SEC = 0.9;
@@ -213,7 +216,7 @@ export class BgmPlayer {
 
   /** Prefetch the stage tracks one by one so stage starts are instant. */
   prefetchStages() {
-    const order: BgmKey[] = ["stage1", "stage2", "stage3", "stage4"];
+    const order: BgmKey[] = ["stage1", "stage2", "stage3", "stage4", "stage5"];
     void (async () => {
       for (const key of order) {
         await this.resolveUrl(key).catch(() => {});

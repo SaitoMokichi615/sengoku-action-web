@@ -12,8 +12,8 @@
 
 import type { CellKind, Theme } from "./stages";
 
-export type StageId = "stage1" | "stage2" | "stage3" | "stage4";
-const STAGE_IDS: StageId[] = ["stage1", "stage2", "stage3", "stage4"];
+export type StageId = "stage1" | "stage2" | "stage3" | "stage4" | "stage5";
+const STAGE_IDS: StageId[] = ["stage1", "stage2", "stage3", "stage4", "stage5"];
 
 export interface StageRecord {
   bestTimeMs: number | null;
@@ -31,8 +31,10 @@ export interface GameState {
   muted: boolean;
   graphicsMode: "sprite" | "canvas";
   stages: Record<StageId, StageRecord>;
-  /** Highest unlocked preset stage number (1-4). */
+  /** Highest unlocked preset stage number (1-5). */
   unlockedStage: number;
+  /** Playable preset stage ids (not always a prefix: see unlockedSet). */
+  unlockedStages: StageId[];
 }
 
 export interface CustomStageRow {
@@ -55,6 +57,14 @@ interface CustomInput {
 }
 
 interface StoredData {
+  /** 2 = five-stage layout (karakuri mansion inserted as stage3). */
+  dataVersion: number;
+  /**
+   * Set when migrating four-stage data in which the castle stage (old
+   * stage3, now stage4) was already unlocked, so inserting the karakuri
+   * stage never re-locks it. Mirrors the Space server's flag.
+   */
+  castleGrandfathered: boolean;
   volume: number;
   bgmVolume: number;
   muted: boolean;
@@ -69,10 +79,10 @@ const STORAGE_KEY = "sengoku-action-web-state-v1";
 const CELL_KINDS: readonly string[] = [
   "ground", "stone", "roof", "wall", "crate", "barrel", "platform", "bridge",
   "spikes", "water", "fence", "bamboo", "pine", "sakura", "torch", "flag",
-  "ashigaru", "spear", "bow", "gun", "ninja", "start", "goal",
-  "andon", "kakejiku", "yoroi",
+  "ashigaru", "spear", "bow", "gun", "ninja", "kite", "start", "goal",
+  "andon", "kakejiku", "yoroi", "gear", "falling", "movingH", "movingV",
 ];
-const THEMES: readonly string[] = ["town", "bamboo", "castle"];
+const THEMES: readonly string[] = ["town", "bamboo", "castle", "karakuri"];
 const CELL_KEY_RE = /^\d{1,3},\d{1,2}$/;
 
 function emptyRecord(): StageRecord {
@@ -81,13 +91,15 @@ function emptyRecord(): StageRecord {
 
 function defaultData(): StoredData {
   return {
+    dataVersion: 2,
+    castleGrandfathered: false,
     volume: 0.7,
     bgmVolume: 0.5,
     muted: false,
     graphicsMode: "canvas",
     stages: {
-      stage1: emptyRecord(), stage2: emptyRecord(),
-      stage3: emptyRecord(), stage4: emptyRecord(),
+      stage1: emptyRecord(), stage2: emptyRecord(), stage3: emptyRecord(),
+      stage4: emptyRecord(), stage5: emptyRecord(),
     },
     customStages: [],
     nextCustomId: 1,
@@ -163,7 +175,25 @@ function sanitize(raw: unknown): StoredData {
   data.graphicsMode = r.graphicsMode === "sprite" ? "sprite" : "canvas";
   if (typeof r.stages === "object" && r.stages !== null) {
     const stages = r.stages as Record<string, unknown>;
-    for (const id of STAGE_IDS) data.stages[id] = sanitizeRecord(stages[id]);
+    if (r.dataVersion === 2) {
+      for (const id of STAGE_IDS) data.stages[id] = sanitizeRecord(stages[id]);
+      data.castleGrandfathered = r.castleGrandfathered === true;
+    } else {
+      // Four-stage data from before the karakuri mansion was inserted
+      // between stages 2 and 3: records follow the stage's identity, so
+      // old stage3 (castle) becomes stage4 and old stage4 (tenshu)
+      // becomes stage5; the new stage3 starts empty. Anyone who had
+      // already unlocked the castle keeps it (castleGrandfathered),
+      // mirroring the Space server's migration.
+      data.stages.stage1 = sanitizeRecord(stages.stage1);
+      data.stages.stage2 = sanitizeRecord(stages.stage2);
+      data.stages.stage4 = sanitizeRecord(stages.stage3);
+      data.stages.stage5 = sanitizeRecord(stages.stage4);
+      data.castleGrandfathered =
+        data.stages.stage2.clearCount > 0
+        || data.stages.stage4.clearCount > 0
+        || data.stages.stage5.clearCount > 0;
+    }
   }
   if (Array.isArray(r.customStages)) {
     const seen = new Set<number>();
@@ -204,12 +234,34 @@ function persist() {
   }
 }
 
-/** Highest unlocked stage number (1-4) from clear counts. */
-function unlockedFrom(stages: Record<StageId, StageRecord>): number {
-  if (stages.stage3.clearCount > 0) return 4;
-  if (stages.stage2.clearCount > 0) return 3;
-  if (stages.stage1.clearCount > 0) return 2;
-  return 1;
+/**
+ * Which preset stages are playable. Normally a stage unlocks when the
+ * previous one is cleared, and any stage with its own clear record (or a
+ * later stage's) stays unlocked. The castle stage (stage4) is special:
+ * it used to be stage3, unlocked by clearing stage2, before the karakuri
+ * stage was inserted in front of it, so migrated players keep it via
+ * castleGrandfathered even before clearing the new stage3. Same rules
+ * as the Space server actions.
+ */
+function unlockedSet(data: StoredData): Set<StageId> {
+  const cleared = (id: StageId) => data.stages[id].clearCount > 0;
+  const out = new Set<StageId>(["stage1"]);
+  if (cleared("stage1") || cleared("stage2") || cleared("stage3") || cleared("stage4") || cleared("stage5"))
+    out.add("stage2");
+  if (cleared("stage2") || cleared("stage3") || cleared("stage4") || cleared("stage5"))
+    out.add("stage3");
+  if (cleared("stage3") || cleared("stage4") || cleared("stage5") || data.castleGrandfathered)
+    out.add("stage4");
+  if (cleared("stage4") || cleared("stage5")) out.add("stage5");
+  return out;
+}
+
+/** Highest unlocked stage number (1-5), kept for display compatibility. */
+function unlockedFrom(data: StoredData): number {
+  const set = unlockedSet(data);
+  let highest = 1;
+  STAGE_IDS.forEach((id, i) => { if (set.has(id)) highest = i + 1; });
+  return highest;
 }
 
 function toState(data: StoredData): GameState {
@@ -222,7 +274,8 @@ function toState(data: StoredData): GameState {
     muted: data.muted,
     graphicsMode: data.graphicsMode,
     stages: data.stages,
-    unlockedStage: unlockedFrom(data.stages),
+    unlockedStage: unlockedFrom(data),
+    unlockedStages: STAGE_IDS.filter((id) => unlockedSet(data).has(id)),
   };
 }
 
@@ -268,8 +321,7 @@ export const api = {
   }): Promise<GameState & { isBestTime: boolean }> {
     checkClearArgs(args.timeMs, args.kills);
     const data = load();
-    const stageNum = STAGE_IDS.indexOf(args.stageId) + 1;
-    if (stageNum < 1 || stageNum > unlockedFrom(data.stages)) {
+    if (!unlockedSet(data).has(args.stageId)) {
       throw new Error("このステージはまだ開放されていません");
     }
     const isBestTime = applyClear(data.stages[args.stageId], args.timeMs, args.kills);

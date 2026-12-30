@@ -8,9 +8,9 @@ export const VIEW_H = 540;
 export const GROUND_Y = 444; // top surface of the main ground in presets
 export const GRID_ROWS = 12; // editor grid height (12 * 48 = 576)
 
-export type Theme = "town" | "bamboo" | "castle";
-export type EnemyKind = "ashigaru" | "spear" | "bow" | "gun" | "ninja";
-export type PresetStageId = "stage1" | "stage2" | "stage3" | "stage4";
+export type Theme = "town" | "bamboo" | "castle" | "karakuri";
+export type EnemyKind = "ashigaru" | "spear" | "bow" | "gun" | "ninja" | "kite";
+export type PresetStageId = "stage1" | "stage2" | "stage3" | "stage4" | "stage5";
 
 // Note: plaster walls (漆喰壁) are NOT solids — they live in
 // StageDef.backdropWalls as pass-through background, with the walkable
@@ -34,6 +34,21 @@ export interface BackdropWall { x: number; y: number; w: number; h: number }
 export interface Hazard { x: number; y: number; w: number; h: number; kind: "spikes" | "water" }
 export interface EnemySpawn { kind: EnemyKind; x: number; top: number }
 
+/**
+ * Dynamic platform (karakuri gimmicks). "falling": shakes when stood on,
+ * then drops away and respawns after a few seconds. "moving": ping-pongs
+ * along one axis from its start position, carrying whoever stands on it.
+ * Coordinates are the platform's top-left at rest; range is in px.
+ */
+export interface DynPlatformDef {
+  x: number; y: number; w: number;
+  kind: "falling" | "moving";
+  axis?: "x" | "y";
+  range?: number;
+  speed?: number;
+  phase?: number;
+}
+
 export interface StageDef {
   id: string;
   name: string;
@@ -46,11 +61,25 @@ export interface StageDef {
   decor: Decor[];
   hazards: Hazard[];
   spawns: EnemySpawn[];
+  /** Falling / moving platforms (karakuri stage, custom stages). */
+  platforms?: DynPlatformDef[];
   goalX: number;
   goalY: number; // ground top at the goal
-  /** Boss arena (stage 4): gates close at arenaLeft/arenaRight on trigger. */
-  boss?: { x: number; top: number; name: string; arenaLeft: number; arenaRight: number };
-  /** Darken only the parallax background a touch (castle stages 3/4) so
+  /**
+   * Goal style. "flag" (default): touch the flag to clear. "gate": a
+   * closed wooden gate with a blinking doorway region that only opens
+   * (and only clears) once every enemy including the boss is defeated.
+   */
+  goalKind?: "flag" | "gate";
+  /** Boss arena: gates close at arenaLeft/arenaRight on trigger. */
+  boss?: {
+    x: number; top: number; name: string;
+    arenaLeft: number; arenaRight: number;
+    kind?: "daimyo" | "hanzo";
+    /** Intro banner subtitle, e.g. 天守閣 最上階 / からくり屋敷 奥の間. */
+    intro?: string;
+  };
+  /** Darken only the parallax background a touch (stages 3/4/5) so
    *  terrain, actors and background-layer decor stand out. Custom stages
    *  never set this. */
   dimBackground?: boolean;
@@ -67,6 +96,7 @@ class Builder {
   decor: Decor[] = [];
   hazards: Hazard[] = [];
   spawns: EnemySpawn[] = [];
+  platforms: DynPlatformDef[] = [];
 
   ground(t0: number, t1: number, top = GROUND_Y, kind: SolidKind = "ground", cap = true) {
     this.solids.push({ x: t0 * TILE, y: top, w: (t1 - t0) * TILE, h: VIEW_H - top + 60, kind, cap });
@@ -137,6 +167,27 @@ class Builder {
   }
   enemy(kind: EnemyKind, tx: number, top = GROUND_Y) {
     this.spawns.push({ kind, x: tx * TILE, top });
+    return this;
+  }
+  /** Falling floor: shakes underfoot, drops, respawns a few seconds later. */
+  falling(tx: number, top: number, tw: number) {
+    this.platforms.push({ x: tx * TILE, y: top, w: tw * TILE, kind: "falling" });
+    return this;
+  }
+  /** Moving floor ping-ponging horizontally from tx, rangeTiles to the right. */
+  movingH(tx: number, top: number, tw: number, rangeTiles: number, speed = 95) {
+    this.platforms.push({
+      x: tx * TILE, y: top, w: tw * TILE, kind: "moving",
+      axis: "x", range: rangeTiles * TILE, speed,
+    });
+    return this;
+  }
+  /** Moving floor ping-ponging vertically upward from top, rangeTiles up. */
+  movingV(tx: number, top: number, tw: number, rangeTiles: number, speed = 80) {
+    this.platforms.push({
+      x: tx * TILE, y: top, w: tw * TILE, kind: "moving",
+      axis: "y", range: rangeTiles * TILE, speed,
+    });
     return this;
   }
 }
@@ -244,12 +295,100 @@ function stage2(): StageDef {
   };
 }
 
+
 // ---------------------------------------------------------------------------
-// Stage 3: 城郭・石垣 — stone ground, plaster backdrop walls with tiled
+// Stage 3: からくり屋敷 — trick mansion interior inserted between the
+// bamboo grove and the castle. Falling floors over a lower storey, moving
+// floors, kite-riding ninja dropping fire, and the boss 半蔵 at the end.
+// The goal is a gate that only opens once every enemy is defeated, so the
+// whole stage is backtrackable: pits have a lower floor you can jump out
+// of, falling floors respawn, moving floors keep running both ways.
+// ---------------------------------------------------------------------------
+function stageKarakuri(): StageDef {
+  const b = new Builder();
+  const widthTiles = 118;
+  const LOWER = 520; // lower-storey floor top under the pits
+  const floor = (t0: number, t1: number, top = GROUND_Y) =>
+    b.ground(t0, t1, top, "stone", false);
+  // Main floor with pit gaps (20-30, 38-48, 72-80) over the lower
+  // storey. Spikes line the pit bottoms under the falling / moving
+  // floors, so dropping in costs 1 HP — but a safe strip of bare floor
+  // is left at each pit edge: land or knock back there, then jump the
+  // 76px back up to the main floor (or onto the respawned falling
+  // floors), so a fall is never a soft-lock.
+  floor(0, 20); floor(30, 38); floor(48, 72); floor(80, widthTiles);
+  floor(20, 30, LOWER); floor(38, 48, LOWER); floor(72, 80, LOWER);
+  b.spikes(21, 8, LOWER); // under falling floors B (safe: 20-21, 29-30)
+  b.spikes(39, 8, LOWER); // under moving floor C (safe: 38-39, 47-48)
+  b.spikes(73, 5, LOWER); // under falling floors D (safe: 72-73, 78-80)
+  // A: entrance hall
+  b.crate(6.2, GROUND_Y, 1).crate(7.3, GROUND_Y, 2).barrel(9.6);
+  b.platform(11, GROUND_Y - 142, 4.2);
+  b.deco("chest", 14.2, GROUND_Y - 142, 46);
+  // B: falling-floor corridor over the first pit + kite ninja overhead
+  b.falling(20.5, GROUND_Y, 2.7).falling(23.7, GROUND_Y, 2.7).falling(26.9, GROUND_Y, 2.7);
+  // C: moving floor across the great hall pit, then a vertical lift to a
+  // high walkway (gunner + chest)
+  b.movingH(38.4, GROUND_Y - 4, 3, 6.4, 92);
+  b.movingV(50.2, GROUND_Y - 6, 2.6, 3.9, 78);
+  b.platform(53.2, GROUND_Y - 194, 4.6);
+  b.deco("chest", 56.8, GROUND_Y - 194, 46);
+  b.crate(58.6, GROUND_Y, 1).barrel(62.4);
+  // D: gear room — falling floors, then a static step, kite ninja overhead
+  b.falling(72.5, GROUND_Y, 2.7).falling(75.7, GROUND_Y, 2.7);
+  b.platform(78.8, GROUND_Y - 58, 1.6);
+  // E: corridor to the boss arena
+  b.crate(82.2, GROUND_Y, 1).crate(83.3, GROUND_Y, 2);
+  b.platform(84.6, GROUND_Y - 148, 4);
+  b.barrel(89.4);
+  // F: Hanzo arena — two one-way platforms for dodging fire / chain sickle
+  b.platform(95.6, GROUND_Y - 148, 3.6).platform(103.6, GROUND_Y - 148, 3.6);
+  // Decor: gears, andon lamps, scrolls, armor, fusuma behind the goal gate.
+  // All background (no collision), so backtracking is never blocked.
+  b.deco("gear", 4.6, GROUND_Y - 120, 150).deco("andon", 2.4, GROUND_Y, 66)
+    .deco("kakejiku", 10.4, GROUND_Y - 64, 150).deco("yoroi", 18.6, GROUND_Y, 124)
+    .deco("gear", 33.4, GROUND_Y - 130, 170).deco("andon", 31.2, GROUND_Y, 66)
+    .deco("shokudai", 36.4, GROUND_Y, 96)
+    .deco("gear", 44.6, GROUND_Y - 110, 140).deco("andon", 49.2, GROUND_Y, 66)
+    .deco("kakejiku", 60.8, GROUND_Y - 64, 150).deco("gear", 66.4, GROUND_Y - 130, 170)
+    .deco("andon", 69.8, GROUND_Y, 66).deco("yoroi", 81.4, GROUND_Y, 124)
+    .deco("gear", 87.6, GROUND_Y - 120, 150).deco("andon", 90.6, GROUND_Y, 66)
+    .deco("gear", 98.4, GROUND_Y - 140, 180).deco("andon", 93.2, GROUND_Y, 66)
+    .deco("kakejiku", 101.4, GROUND_Y - 64, 150)
+    .deco("gear", 108.6, GROUND_Y - 130, 170).deco("andon", 110.8, GROUND_Y, 66)
+    .deco("fusuma", 115.6, GROUND_Y, 188);
+  // Enemies (13 + boss). Kite ninja body top ~196px: reachable with a jump
+  // slash from the floor/platforms below, and easily with gun / bomb.
+  b.enemy("ashigaru", 13).enemy("bow", 12.2, GROUND_Y - 142)
+    .enemy("spear", 17.6)
+    .enemy("kite", 24.6, 196).enemy("ninja", 34.6)
+    .enemy("ashigaru", 49.6)
+    .enemy("gun", 54.6, GROUND_Y - 194).enemy("spear", 56.4)
+    .enemy("ninja", 60.6)
+    .enemy("kite", 75.2, 196).enemy("bow", 80.8)
+    .enemy("ashigaru", 86.4).enemy("bow", 85.8, GROUND_Y - 148);
+  return {
+    id: "stage3", name: "ステージ3 からくり屋敷",
+    subtitle: "落ちる床・動く床・凧忍者の炎を越え、半蔵を倒して門を開け",
+    theme: "karakuri", dimBackground: true, widthTiles, worldW: widthTiles * TILE,
+    solids: b.solids, backdropWalls: b.backdropWalls, decor: b.decor,
+    hazards: b.hazards, spawns: b.spawns, platforms: b.platforms,
+    goalX: 113.4 * TILE, goalY: GROUND_Y, goalKind: "gate",
+    startX: 120, startBottom: GROUND_Y,
+    boss: {
+      x: 105 * TILE, top: GROUND_Y, name: "半蔵", kind: "hanzo",
+      intro: "からくり屋敷 奥の間",
+      arenaLeft: 91 * TILE, arenaRight: 112 * TILE,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Stage 4: 城郭・石垣 — stone ground, plaster backdrop walls with tiled
 // roofs resting on them to run on, turrets (櫓) and the castle gate.
 // Spear + gun heavy.
 // ---------------------------------------------------------------------------
-function stage3(): StageDef {
+function stageCastle(): StageDef {
   const b = new Builder();
   const widthTiles = 120;
   const stoneGround = (t0: number, t1: number) => b.ground(t0, t1, GROUND_Y, "stone", false);
@@ -307,7 +446,7 @@ function stage3(): StageDef {
     .enemy("ashigaru", 88.8).enemy("spear", 99, 6 * TILE - 26).enemy("gun", 103.4)
     .enemy("ninja", 106.2).enemy("spear", 108.8);
   return {
-    id: "stage3", name: "ステージ3 城郭・石垣", subtitle: "瓦屋根を駆け、槍と鉄砲をかいくぐって城門へ",
+    id: "stage4", name: "ステージ4 城郭・石垣", subtitle: "瓦屋根を駆け、槍と鉄砲をかいくぐって城門へ",
     theme: "castle", dimBackground: true, widthTiles, worldW: widthTiles * TILE,
     solids: b.solids, backdropWalls: b.backdropWalls, decor: b.decor, hazards: b.hazards, spawns: b.spawns,
     goalX: 112.8 * TILE, goalY: GROUND_Y, startX: 120, startBottom: GROUND_Y,
@@ -316,11 +455,11 @@ function stage3(): StageDef {
 
 
 // ---------------------------------------------------------------------------
-// Stage 4: 天守閣・大名戦 — short indoor corridor, then the daimyo boss
+// Stage 5: 天守閣・大名戦 — short indoor corridor, then the daimyo boss
 // arena. Indoor theme ("tenshu"): plaster walls, pillars, byobu screens,
 // crest banners, tatami floor (drawn in canvasArt).
 // ---------------------------------------------------------------------------
-function stage4(): StageDef {
+function stageTenshu(): StageDef {
   const b = new Builder();
   const widthTiles = 66;
   // Tatami / board floor the whole way (stone kind, no grass cap).
@@ -360,19 +499,22 @@ function stage4(): StageDef {
   b.platform(40.4, GROUND_Y - 148, 3.6).platform(50.4, GROUND_Y - 148, 3.6);
   b.enemy("ashigaru", 10.2).enemy("spear", 20.4).enemy("ashigaru", 27.2);
   return {
-    id: "stage4", name: "ステージ4 天守閣・大名戦",
+    id: "stage5", name: "ステージ5 天守閣・大名戦",
     subtitle: "天守閣の奥で大名と決戦。武器を使い分けて挑め",
     theme: "tenshu", dimBackground: true, widthTiles, worldW: widthTiles * TILE,
     solids: b.solids, backdropWalls: b.backdropWalls, decor: b.decor, hazards: b.hazards, spawns: b.spawns,
     goalX: 61.6 * TILE, goalY: GROUND_Y, startX: 120, startBottom: GROUND_Y,
     boss: {
-      x: 52 * TILE, top: GROUND_Y, name: "大名・鬼武蔵",
+      x: 52 * TILE, top: GROUND_Y, name: "大名・鬼武蔵", kind: "daimyo",
+      intro: "天守閣 最上階",
       arenaLeft: 33.6 * TILE, arenaRight: 59.4 * TILE,
     },
   };
 }
 
-export const PRESET_STAGES: StageDef[] = [stage1(), stage2(), stage3(), stage4()];
+export const PRESET_STAGES: StageDef[] = [
+  stage1(), stage2(), stageKarakuri(), stageCastle(), stageTenshu(),
+];
 
 export function presetStage(id: PresetStageId): StageDef {
   return PRESET_STAGES.find((s) => s.id === id) ?? PRESET_STAGES[0]!;
@@ -384,7 +526,8 @@ export function presetStage(id: PresetStageId): StageDef {
 export type CellKind =
   | "ground" | "stone" | "roof" | "wall" | "crate" | "barrel" | "platform" | "bridge"
   | "spikes" | "water" | "fence" | "bamboo" | "pine" | "sakura" | "torch" | "flag"
-  | "andon" | "kakejiku" | "yoroi"
+  | "andon" | "kakejiku" | "yoroi" | "gear"
+  | "falling" | "movingH" | "movingV"
   | EnemyKind | "start" | "goal";
 
 export interface CustomStageData {
@@ -394,7 +537,7 @@ export interface CustomStageData {
   cells: Record<string, CellKind>;
 }
 
-export const ENEMY_CELL_KINDS: EnemyKind[] = ["ashigaru", "spear", "bow", "gun", "ninja"];
+export const ENEMY_CELL_KINDS: EnemyKind[] = ["ashigaru", "spear", "bow", "gun", "ninja", "kite"];
 
 export function cellKey(x: number, y: number): string {
   return `${x},${y}`;
@@ -427,7 +570,8 @@ export function validateCustomStage(data: CustomStageData): CustomValidation {
   const goals = entries.filter(([, k]) => k === "goal");
   const enemies = entries.filter(([, k]) => (ENEMY_CELL_KINDS as string[]).includes(k));
   const solids = entries.filter(([, k]) =>
-    ["ground", "stone", "roof", "crate", "barrel", "platform", "bridge"].includes(k));
+    ["ground", "stone", "roof", "crate", "barrel", "platform", "bridge",
+     "falling", "movingH", "movingV"].includes(k));
   if (starts.length === 0) errors.push("スタート地点がありません。パレットの「スタート」を配置してください");
   if (starts.length > 1) errors.push("スタート地点は1つだけにしてください");
   if (goals.length === 0) errors.push("ゴール（門）がありません。パレットの「ゴール」を配置してください");
@@ -444,7 +588,8 @@ export function validateCustomStage(data: CustomStageData): CustomValidation {
     const [x, y] = parse(key);
     for (let dy = 1; dy <= 4; dy++) {
       const below = data.cells[cellKey(x, y + dy)];
-      if (below && ["ground", "stone", "roof", "crate", "barrel", "platform", "bridge"].includes(below))
+      if (below && ["ground", "stone", "roof", "crate", "barrel", "platform", "bridge",
+        "falling", "movingH", "movingV"].includes(below))
         return true;
     }
     return false;
@@ -458,7 +603,7 @@ export function validateCustomStage(data: CustomStageData): CustomValidation {
 
 const DECOR_HEIGHTS: Record<string, number> = {
   fence: 62, bamboo: 168, pine: 104, sakura: 108, torch: 92, flag: 118,
-  andon: 66, kakejiku: 150, yoroi: 124,
+  andon: 66, kakejiku: 150, yoroi: 124, gear: 132,
 };
 
 /** Convert an editor grid into a playable StageDef. */
@@ -519,6 +664,27 @@ export function customToStage(data: CustomStageData, id = "custom"): StageDef {
       for (let i = x; i < end; i++) consumed.add(cellKey(i, y));
       x = end;
     }
+    // Dynamic platforms merge too. Editor defaults: movingH travels
+    // 4 tiles right, movingV travels 3 tiles up, then both come back.
+    x = 0;
+    while (x < widthTiles) {
+      const kind = cells[cellKey(x, y)];
+      if (kind !== "falling" && kind !== "movingH" && kind !== "movingV") { x++; continue; }
+      let end = x + 1;
+      while (end < widthTiles && cells[cellKey(end, y)] === kind) end++;
+      if (kind === "falling") {
+        b.platforms.push({ x: x * TILE, y: y * TILE, w: (end - x) * TILE, kind: "falling" });
+      } else {
+        b.platforms.push({
+          x: x * TILE, y: y * TILE, w: (end - x) * TILE, kind: "moving",
+          axis: kind === "movingH" ? "x" : "y",
+          range: (kind === "movingH" ? 4 : 3) * TILE,
+          speed: kind === "movingH" ? 92 : 78,
+        });
+      }
+      for (let i = x; i < end; i++) consumed.add(cellKey(i, y));
+      x = end;
+    }
     // Platforms / bridges merge too (one-way).
     x = 0;
     while (x < widthTiles) {
@@ -555,11 +721,16 @@ export function customToStage(data: CustomStageData, id = "custom"): StageDef {
         b.hazards.push({ x: px, y: y * TILE + 8, w: TILE, h: TILE, kind: "water" });
         break;
       case "fence": case "bamboo": case "pine": case "sakura": case "torch": case "flag":
-      case "andon": case "kakejiku": case "yoroi":
+      case "andon": case "kakejiku": case "yoroi": case "gear":
         b.deco(kind, x + 0.5, bottom, DECOR_HEIGHTS[kind] ?? 80);
         break;
       case "ashigaru": case "spear": case "bow": case "gun": case "ninja":
         b.spawns.push({ kind, x: px + 8, top: bottom });
+        break;
+      case "kite":
+        // Kite ninja: the placed cell is where the ninja's body hangs;
+        // the kite itself is drawn above it.
+        b.spawns.push({ kind, x: px + 6, top: y * TILE });
         break;
       case "start":
         startX = px + 7;
@@ -578,7 +749,8 @@ export function customToStage(data: CustomStageData, id = "custom"): StageDef {
   return {
     id, name: data.name, subtitle: "カスタムステージ", theme: data.theme,
     widthTiles, worldW: widthTiles * TILE,
-    solids: b.solids, backdropWalls: b.backdropWalls, decor: b.decor, hazards: b.hazards, spawns: b.spawns,
+    solids: b.solids, backdropWalls: b.backdropWalls, decor: b.decor, hazards: b.hazards,
+    spawns: b.spawns, platforms: b.platforms,
     goalX, goalY, startX, startBottom,
   };
 }

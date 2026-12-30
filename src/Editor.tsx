@@ -34,6 +34,14 @@ const PALETTE: { group: string; items: { kind: Tool; label: string; color: strin
     ],
   },
   {
+    group: "仕掛け",
+    items: [
+      { kind: "falling", label: "落ちる床", color: "#b39a6d", glyph: "落" },
+      { kind: "movingH", label: "動く床・横", color: "#8a6a42", glyph: "↔" },
+      { kind: "movingV", label: "動く床・縦", color: "#8a6a42", glyph: "↕" },
+    ],
+  },
+  {
     group: "飾り",
     items: [
       { kind: "wall", label: "白壁・背景", color: "#b8ab8a", glyph: "壁" },
@@ -46,6 +54,7 @@ const PALETTE: { group: string; items: { kind: Tool; label: string; color: strin
       { kind: "andon", label: "行灯", color: "#e8b34c", glyph: "灯" },
       { kind: "kakejiku", label: "掛け軸", color: "#2c4470", glyph: "軸" },
       { kind: "yoroi", label: "甲冑飾り", color: "#8c2f39", glyph: "鎧" },
+      { kind: "gear", label: "歯車", color: "#8a6a42", glyph: "歯" },
     ],
   },
   {
@@ -56,6 +65,7 @@ const PALETTE: { group: string; items: { kind: Tool; label: string; color: strin
       { kind: "bow", label: "弓足軽", color: "#3c7350", glyph: "弓" },
       { kind: "gun", label: "鉄砲足軽", color: "#96402c", glyph: "鉄" },
       { kind: "ninja", label: "忍者", color: "#232946", glyph: "忍" },
+      { kind: "kite", label: "凧忍者", color: "#c0392b", glyph: "凧" },
     ],
   },
   {
@@ -70,10 +80,11 @@ const PALETTE: { group: string; items: { kind: Tool; label: string; color: strin
 ];
 
 const ENEMY_GLYPH: Record<string, string> = {
-  ashigaru: "足", spear: "槍", bow: "弓", gun: "鉄", ninja: "忍",
+  ashigaru: "足", spear: "槍", bow: "弓", gun: "鉄", ninja: "忍", kite: "凧",
 };
 const ENEMY_COLOR: Record<string, string> = {
-  ashigaru: "#7a6248", spear: "#33548a", bow: "#3c7350", gun: "#96402c", ninja: "#232946",
+  ashigaru: "#7a6248", spear: "#33548a", bow: "#3c7350", gun: "#96402c",
+  ninja: "#232946", kite: "#c0392b",
 };
 
 function drawCell(
@@ -235,6 +246,89 @@ function drawCell(
       ctx.strokeStyle = "#e3b83c"; ctx.lineWidth = 3.4; ctx.lineCap = "round";
       ctx.beginPath(); ctx.arc(24, 2, 8, Math.PI * 1.15, Math.PI * 1.85); ctx.stroke();
       break;
+    case "falling":
+      // Cracked pale planks + red warning stripe
+      ctx.fillStyle = "#d8c49a"; ctx.fillRect(0, 2, 48, 13);
+      ctx.strokeStyle = "rgba(90,70,40,0.9)"; ctx.lineWidth = 2;
+      ctx.strokeRect(1, 3, 46, 11);
+      ctx.strokeStyle = "rgba(60,42,20,0.95)"; ctx.lineWidth = 1.8; ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(12, 3); ctx.lineTo(18, 8); ctx.lineTo(14, 14);
+      ctx.moveTo(32, 3); ctx.lineTo(27, 9); ctx.lineTo(34, 14);
+      ctx.stroke();
+      ctx.fillStyle = "#c0392b";
+      for (let px = 4; px < 42; px += 16) {
+        ctx.beginPath();
+        ctx.moveTo(px, 15); ctx.lineTo(px + 8, 15); ctx.lineTo(px + 4, 21); ctx.lineTo(px - 4, 21);
+        ctx.closePath(); ctx.fill();
+      }
+      break;
+    case "movingH":
+    case "movingV": {
+      // Planks on a beam with side gears + travel direction arrow
+      ctx.strokeStyle = "rgba(140,110,72,0.9)"; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.moveTo(8, 2); ctx.lineTo(8, -14); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(40, 2); ctx.lineTo(40, -14); ctx.stroke();
+      ctx.fillStyle = "#c89a5e"; ctx.fillRect(0, 2, 48, 11);
+      ctx.strokeStyle = "rgba(90,58,28,0.9)"; ctx.lineWidth = 2;
+      ctx.strokeRect(1, 3, 46, 9);
+      ctx.fillStyle = "#5d4023"; ctx.fillRect(0, 13, 48, 7);
+      ctx.fillStyle = "#c9a227"; ctx.fillRect(0, 2, 48, 3);
+      ctx.fillStyle = "#8a6a42";
+      for (const gx of [8, 40]) {
+        ctx.beginPath(); ctx.arc(gx, 26, 7, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = "#26303f"; ctx.lineWidth = 1.6; ctx.stroke();
+      }
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "bold 17px sans-serif";
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText(kind === "movingH" ? "↔" : "↕", 24, 38);
+      break;
+    }
+    case "gear":
+      // Wall gear (background decor)
+      ctx.save();
+      ctx.translate(24, 20);
+      ctx.fillStyle = "#8a6a42";
+      ctx.strokeStyle = "#26303f"; ctx.lineWidth = 2;
+      ctx.beginPath();
+      for (let i = 0; i < 10; i++) {
+        const a = (i / 10) * Math.PI * 2;
+        const r1 = 15, r2 = 19;
+        ctx.lineTo(Math.cos(a) * r1, Math.sin(a) * r1);
+        ctx.lineTo(Math.cos(a + 0.18) * r2, Math.sin(a + 0.18) * r2);
+        ctx.lineTo(Math.cos(a + 0.4) * r2, Math.sin(a + 0.4) * r2);
+        ctx.lineTo(Math.cos(a + 0.58) * r1, Math.sin(a + 0.58) * r1);
+      }
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = "#4c3319";
+      ctx.beginPath(); ctx.arc(0, 0, 5, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+      break;
+    case "kite":
+      // Diamond kite above the ninja disc
+      ctx.fillStyle = "#e8e0c8";
+      ctx.strokeStyle = "#26303f"; ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(24, -26); ctx.lineTo(42, -8); ctx.lineTo(24, 12); ctx.lineTo(6, -8);
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = "#c0392b";
+      ctx.beginPath();
+      ctx.moveTo(24, -26); ctx.lineTo(42, -8); ctx.lineTo(24, -8);
+      ctx.closePath(); ctx.fill();
+      ctx.strokeStyle = "rgba(90,70,44,0.9)"; ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(10, -6); ctx.lineTo(17, 12);
+      ctx.moveTo(38, -6); ctx.lineTo(31, 12);
+      ctx.stroke();
+      ctx.fillStyle = ENEMY_COLOR.kite ?? "#c0392b";
+      ctx.beginPath(); ctx.arc(24, 26, 15, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = "#26303f"; ctx.lineWidth = 2.4; ctx.stroke();
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "bold 16px sans-serif";
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText("凧", 24, 27);
+      break;
     case "start":
     case "goal": {
       const isStart = kind === "start";
@@ -293,7 +387,7 @@ export function Editor({ initial, onBack, onTestPlay }: EditorProps) {
   const validation = useMemo(() => validateCustomStage(data), [data]);
   const enemyCount = useMemo(
     () => Object.values(cells).filter((k) =>
-      ["ashigaru", "spear", "bow", "gun", "ninja"].includes(k)).length,
+      ["ashigaru", "spear", "bow", "gun", "ninja", "kite"].includes(k)).length,
     [cells],
   );
 
@@ -497,6 +591,7 @@ export function Editor({ initial, onBack, onTestPlay }: EditorProps) {
             <option value="town" className="text-black">城下</option>
             <option value="bamboo" className="text-black">竹林</option>
             <option value="castle" className="text-black">城郭</option>
+            <option value="karakuri" className="text-black">屋敷</option>
           </select>
         </label>
         <button type="button" onClick={() => saveMutation.mutate()}
@@ -605,6 +700,8 @@ export function Editor({ initial, onBack, onTestPlay }: EditorProps) {
               配置OK。タップ/ドラッグで配置、「スクロール」道具や下のスライダーで横移動できます。
               白壁は背景で通り抜け可能。瓦屋根の真下に並べると建物になります。
               瓦屋根は下からジャンプですり抜け、上から着地できます。
+              落ちる床は乗ると震えて落下し、しばらくで復活。動く床・横は右へ4マス、動く床・縦は上へ3マス往復します。
+              凧忍者は配置したマスの高さを飛び、炎を落とします。
               {dirty ? "（未保存の変更があります）" : ""}
             </span>
           )}

@@ -60,7 +60,7 @@ function poly(ctx: Ctx, pts: [number, number][], fill: string, stroke = true) {
 // ---------------------------------------------------------------------------
 // Background: sky, sun, clouds, mountain ridges, distant castle, petals.
 // ---------------------------------------------------------------------------
-export type BgTheme = "town" | "bamboo" | "castle" | "tenshu";
+export type BgTheme = "town" | "bamboo" | "castle" | "tenshu" | "karakuri";
 
 export function drawCanvasBackground(
   ctx: Ctx, camX: number, viewW: number, viewH: number, groundY: number, time: number,
@@ -68,6 +68,10 @@ export function drawCanvasBackground(
 ) {
   if (theme === "tenshu") {
     drawTenshuBackground(ctx, camX, viewW, viewH, groundY, time);
+    return;
+  }
+  if (theme === "karakuri") {
+    drawKarakuriBackground(ctx, camX, viewW, viewH, groundY, time);
     return;
   }
   const sky = ctx.createLinearGradient(0, 0, 0, viewH);
@@ -907,6 +911,7 @@ export function drawDecorCanvas(
     case "chaki": drawChaki(ctx); break;
     case "hibachi": drawHibachi(ctx, time); break;
     case "fusuma": drawFusuma(ctx); break;
+    case "gear": drawGearDecor(ctx, time, x); break;
     default: break;
   }
   ctx.restore();
@@ -3967,4 +3972,751 @@ export function drawBossCanvas(ctx: Ctx, e: BossPose) {
 
   ctx.restore(); // lean
   ctx.restore(); // translate/flip
+}
+
+// ---------------------------------------------------------------------------
+// Karakuri mansion (stage 3): dim wooden interior — plank walls, heavy
+// beams and pillars, slowly turning gears, ropes and pulleys, shoji
+// windows letting in pale light, hanging paper lanterns. Background only;
+// the dim veil is applied by the game on top of this layer, like the
+// castle stages, so actors and terrain stay bright.
+// ---------------------------------------------------------------------------
+function drawGearShape(ctx: Ctx, r: number, teeth: number, rot: number, fill: string) {
+  ctx.save();
+  ctx.rotate(rot);
+  ctx.fillStyle = fill;
+  ctx.strokeStyle = OUTLINE;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (let i = 0; i < teeth; i++) {
+    const a = (i / teeth) * Math.PI * 2;
+    const step = (Math.PI * 2) / teeth;
+    const pts: [number, number][] = [
+      [Math.cos(a) * r, Math.sin(a) * r],
+      [Math.cos(a + step * 0.28) * r, Math.sin(a + step * 0.28) * r],
+      [Math.cos(a + step * 0.4) * r * 1.18, Math.sin(a + step * 0.4) * r * 1.18],
+      [Math.cos(a + step * 0.62) * r * 1.18, Math.sin(a + step * 0.62) * r * 1.18],
+      [Math.cos(a + step * 0.74) * r, Math.sin(a + step * 0.74) * r],
+    ];
+    pts.forEach(([px, py], j) => {
+      if (i === 0 && j === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    });
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+  // Rim + spokes + hub
+  ctx.beginPath(); ctx.arc(0, 0, r * 0.78, 0, Math.PI * 2);
+  ctx.strokeStyle = "rgba(38,48,63,0.55)"; ctx.lineWidth = 2.4; ctx.stroke();
+  ctx.lineWidth = Math.max(3, r * 0.13);
+  ctx.strokeStyle = fill;
+  for (let i = 0; i < 4; i++) {
+    const a = (i / 4) * Math.PI * 2 + 0.4;
+    ctx.beginPath();
+    ctx.moveTo(Math.cos(a) * r * 0.16, Math.sin(a) * r * 0.16);
+    ctx.lineTo(Math.cos(a) * r * 0.76, Math.sin(a) * r * 0.76);
+    ctx.stroke();
+  }
+  ctx.fillStyle = "#4c3319";
+  ctx.beginPath(); ctx.arc(0, 0, r * 0.2, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = OUTLINE; ctx.lineWidth = 2; ctx.stroke();
+  ctx.fillStyle = "#c9a227";
+  ctx.beginPath(); ctx.arc(0, 0, r * 0.08, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+/** Wall-mounted gear decor (background layer, slowly turning). */
+function drawGearDecor(ctx: Ctx, time: number, seedX: number) {
+  // Decor space: 100 units tall, origin at the base centre. The gear hangs
+  // on the wall; a rope over its top hints at the mechanism.
+  const dir = Math.floor(seedX / 97) % 2 === 0 ? 1 : -1;
+  ctx.strokeStyle = "rgba(140,110,72,0.9)";
+  ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(-34, -118); ctx.lineTo(-30, -62); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(34, -118); ctx.lineTo(30, -62); ctx.stroke();
+  ctx.save();
+  ctx.translate(0, -58);
+  drawGearShape(ctx, 42, 12, dir * time * 0.35 + seedX * 0.01, "#8a6a42");
+  ctx.restore();
+  ctx.save();
+  ctx.translate(38, -22);
+  drawGearShape(ctx, 20, 9, -dir * time * 0.72 + seedX * 0.02, "#75572f");
+  ctx.restore();
+}
+
+function drawKarakuriBackground(
+  ctx: Ctx, camX: number, viewW: number, viewH: number, groundY: number, time: number,
+) {
+  // Dim plank wall
+  const wall = ctx.createLinearGradient(0, 0, 0, viewH);
+  wall.addColorStop(0, "#4a3a2c");
+  wall.addColorStop(0.55, "#5d4a36");
+  wall.addColorStop(1, "#3e3023");
+  ctx.fillStyle = wall;
+  ctx.fillRect(0, 0, viewW, viewH);
+  // Horizontal planks (far layer)
+  const plankOff = -((camX * 0.25) % 150);
+  ctx.strokeStyle = "rgba(30,20,12,0.5)";
+  ctx.lineWidth = 2;
+  for (let y = 56; y < groundY; y += 46) {
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(viewW, y); ctx.stroke();
+  }
+  ctx.strokeStyle = "rgba(30,20,12,0.35)";
+  for (let x = plankOff - 150; x < viewW + 150; x += 150) {
+    ctx.beginPath(); ctx.moveTo(x, 48); ctx.lineTo(x, groundY); ctx.stroke();
+  }
+  // Shoji windows with pale light (mid layer)
+  const winSpan = 430;
+  const winOff = -((camX * 0.42) % winSpan);
+  for (let x = winOff - winSpan; x < viewW + winSpan; x += winSpan) {
+    const wx = x + 120;
+    const wy = 92;
+    const glow = ctx.createRadialGradient(wx + 55, wy + 80, 10, wx + 55, wy + 80, 190);
+    glow.addColorStop(0, "rgba(240,226,180,0.30)");
+    glow.addColorStop(1, "rgba(240,226,180,0)");
+    ctx.fillStyle = glow;
+    ctx.fillRect(wx - 140, wy - 110, 390, 390);
+    ctx.fillStyle = "rgba(238,230,205,0.88)";
+    ctx.fillRect(wx, wy, 110, 160);
+    ctx.strokeStyle = "rgba(60,40,20,0.9)";
+    ctx.lineWidth = 4;
+    ctx.strokeRect(wx, wy, 110, 160);
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = "rgba(90,64,36,0.7)";
+    for (let i = 1; i < 3; i++) {
+      ctx.beginPath(); ctx.moveTo(wx + (i * 110) / 3, wy); ctx.lineTo(wx + (i * 110) / 3, wy + 160); ctx.stroke();
+    }
+    for (let i = 1; i < 5; i++) {
+      ctx.beginPath(); ctx.moveTo(wx, wy + (i * 160) / 5); ctx.lineTo(wx + 110, wy + (i * 160) / 5); ctx.stroke();
+    }
+    // Silhouette of a branch outside
+    ctx.strokeStyle = "rgba(70,80,70,0.5)";
+    ctx.lineWidth = 5;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(wx + 6, wy + 150);
+    ctx.quadraticCurveTo(wx + 50, wy + 96, wx + 104, wy + 70);
+    ctx.stroke();
+  }
+  // Big slow gears + ropes (mid layer, opposite the windows)
+  const gearSpan = 520;
+  const gearOff = -((camX * 0.5) % gearSpan);
+  for (let x = gearOff - gearSpan; x < viewW + gearSpan; x += gearSpan) {
+    const gx = x + 330;
+    ctx.save();
+    ctx.translate(gx, 150);
+    ctx.globalAlpha = 0.82;
+    drawGearShape(ctx, 64, 14, time * 0.22 + x * 0.01, "#6d5233");
+    ctx.restore();
+    ctx.save();
+    ctx.translate(gx + 96, 216);
+    ctx.globalAlpha = 0.82;
+    drawGearShape(ctx, 38, 11, -time * 0.37 + x * 0.02, "#5d452a");
+    ctx.restore();
+    ctx.globalAlpha = 1;
+    // Rope + pulley + counterweight
+    ctx.strokeStyle = "rgba(160,128,84,0.85)";
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(gx + 150, 48); ctx.lineTo(gx + 150, 250); ctx.stroke();
+    ctx.fillStyle = "#4c3319";
+    ctx.beginPath(); ctx.arc(gx + 150, 66, 13, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = OUTLINE; ctx.lineWidth = 2; ctx.stroke();
+    ctx.fillStyle = "#6d6d72";
+    rr(ctx, gx + 136, 250, 28, 36, 4); ctx.fill(); ctx.stroke();
+  }
+  // Ceiling beams + pillars (near layer)
+  ctx.fillStyle = "#382818";
+  ctx.fillRect(0, 0, viewW, 36);
+  ctx.fillStyle = "#46331f";
+  ctx.fillRect(0, 36, viewW, 14);
+  ctx.strokeStyle = "rgba(20,12,6,0.85)";
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(0, 50); ctx.lineTo(viewW, 50); ctx.stroke();
+  const pillarSpan = 330;
+  const pillarOff = -((camX * 0.72) % pillarSpan);
+  for (let x = pillarOff - pillarSpan; x < viewW + pillarSpan; x += pillarSpan) {
+    const px = x + 30;
+    const grad = ctx.createLinearGradient(px, 0, px + 32, 0);
+    grad.addColorStop(0, "#33240f");
+    grad.addColorStop(0.45, "#5d4023");
+    grad.addColorStop(1, "#33240f");
+    ctx.fillStyle = grad;
+    ctx.fillRect(px, 30, 32, groundY - 30);
+    ctx.strokeStyle = "rgba(20,12,6,0.85)";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(px, 30, 32, groundY - 30);
+    ctx.fillStyle = "#2a1c0c";
+    ctx.fillRect(px - 5, groundY - 24, 42, 24);
+    // Hanging paper lantern beside the pillar
+    const lx = px + 74;
+    const ly = 126 + Math.sin(time * 1.5 + px) * 2.4;
+    const glow = ctx.createRadialGradient(lx, ly, 4, lx, ly, 66);
+    glow.addColorStop(0, "rgba(255,206,120,0.5)");
+    glow.addColorStop(1, "rgba(255,206,120,0)");
+    ctx.fillStyle = glow;
+    ctx.fillRect(lx - 66, ly - 66, 132, 132);
+    ctx.strokeStyle = "#382818";
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(lx, 50); ctx.lineTo(lx, ly - 21); ctx.stroke();
+    ctx.fillStyle = "#f2d492";
+    ellipse(ctx, lx, ly, 14, 18); ctx.fill();
+    ctx.strokeStyle = "rgba(150,100,40,0.9)";
+    ctx.lineWidth = 1.6; ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(lx - 14, ly - 6); ctx.lineTo(lx + 14, ly - 6);
+    ctx.moveTo(lx - 14, ly + 6); ctx.lineTo(lx + 14, ly + 6);
+    ctx.stroke();
+    ctx.fillStyle = "#c0392b";
+    ctx.fillRect(lx - 6, ly - 23, 12, 5);
+    ctx.fillRect(lx - 6, ly + 18, 12, 5);
+  }
+  // Wainscot band above the floor
+  ctx.fillStyle = "#4c3822";
+  ctx.fillRect(0, groundY - 30, viewW, 30);
+  ctx.strokeStyle = "rgba(20,12,6,0.8)";
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(0, groundY - 30); ctx.lineTo(viewW, groundY - 30); ctx.stroke();
+}
+
+/** Wooden plank floor for the karakuri mansion (top boards + dark body). */
+export function drawWoodFloorCanvas(ctx: Ctx, x: number, y: number, w: number, h: number) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(x, y, w, h);
+  ctx.clip();
+  const g = ctx.createLinearGradient(0, y, 0, y + h);
+  g.addColorStop(0, "#8a653c");
+  g.addColorStop(0.25, "#75552f");
+  g.addColorStop(1, "#4c3822");
+  ctx.fillStyle = g;
+  ctx.fillRect(x, y, w, h);
+  // Top boards (world-aligned seams so long floors continue seamlessly)
+  ctx.fillStyle = "#a97a42";
+  ctx.fillRect(x, y, w, 14);
+  ctx.strokeStyle = "rgba(70,44,18,0.75)";
+  ctx.lineWidth = 2;
+  const boardW = 96;
+  const startX = Math.floor(x / boardW) * boardW;
+  for (let bx = startX; bx < x + w; bx += boardW) {
+    ctx.beginPath(); ctx.moveTo(bx, y); ctx.lineTo(bx, y + 14); ctx.stroke();
+    ctx.fillStyle = "#4a4238";
+    ellipse(ctx, bx + 8, y + 7, 1.8, 1.8); ctx.fill();
+    ellipse(ctx, bx + boardW - 8, y + 7, 1.8, 1.8); ctx.fill();
+  }
+  ctx.fillStyle = "rgba(255,240,210,0.45)";
+  ctx.fillRect(x, y, w, 3);
+  ctx.strokeStyle = "rgba(40,26,14,0.8)";
+  ctx.beginPath(); ctx.moveTo(x, y + 14); ctx.lineTo(x + w, y + 14); ctx.stroke();
+  // Body planks + support beams
+  ctx.strokeStyle = "rgba(40,26,14,0.45)";
+  ctx.lineWidth = 1.8;
+  for (let py = y + 44; py < y + h; py += 30) {
+    ctx.beginPath(); ctx.moveTo(x, py); ctx.lineTo(x + w, py); ctx.stroke();
+  }
+  for (let bx = startX; bx < x + w; bx += boardW * 2) {
+    ctx.fillStyle = "rgba(56,40,24,0.55)";
+    ctx.fillRect(bx, y + 14, 12, h - 14);
+  }
+  ctx.restore();
+}
+
+/**
+ * Dynamic platform: falling floors are cracked pale planks (shake offset
+ * and ghost respawn handled by the caller via state), moving floors are
+ * sturdy planks on a gear-and-rope mechanism.
+ */
+export function drawDynPlatformCanvas(
+  ctx: Ctx, x: number, y: number, w: number,
+  kind: "falling" | "moving", state: string, time: number,
+) {
+  ctx.save();
+  ctx.translate(x, y);
+  if (state === "ghost") ctx.globalAlpha = 0.32;
+  if (kind === "moving") {
+    // Ropes up to the ceiling + side gears turning with travel
+    ctx.strokeStyle = "rgba(160,128,84,0.9)";
+    ctx.lineWidth = 3;
+    for (const rx of [12, w - 12]) {
+      ctx.beginPath(); ctx.moveTo(rx, 2); ctx.lineTo(rx, -150); ctx.stroke();
+    }
+    ctx.save();
+    ctx.translate(10, 20);
+    drawGearShape(ctx, 13, 9, time * 1.6, "#8a6a42");
+    ctx.restore();
+    ctx.save();
+    ctx.translate(w - 10, 20);
+    drawGearShape(ctx, 13, 9, -time * 1.6, "#8a6a42");
+    ctx.restore();
+    // Beam + planks
+    ctx.fillStyle = "#5d4023";
+    ctx.fillRect(0, 10, w, 10);
+    const pw = 34;
+    for (let px = 0; px < w; px += pw) {
+      const seg = Math.min(pw, w - px);
+      const g = ctx.createLinearGradient(0, 0, 0, 12);
+      g.addColorStop(0, "#c89a5e");
+      g.addColorStop(1, "#9a6c38");
+      ctx.fillStyle = g;
+      ctx.fillRect(px, 0, seg, 11);
+      ctx.strokeStyle = "rgba(90,58,28,0.85)";
+      ctx.lineWidth = 1.6;
+      ctx.strokeRect(px + 0.7, 0.7, seg - 1.4, 9.6);
+    }
+    ctx.fillStyle = "#c9a227";
+    ctx.fillRect(0, 0, w, 3);
+  } else {
+    // Falling floor: pale cracked planks with a red warning stripe so it
+    // reads as "this will drop" at a glance.
+    const pw = 36;
+    for (let px = 0; px < w; px += pw) {
+      const seg = Math.min(pw, w - px);
+      const g = ctx.createLinearGradient(0, 0, 0, 14);
+      g.addColorStop(0, "#d8c49a");
+      g.addColorStop(1, "#b39a6d");
+      ctx.fillStyle = g;
+      ctx.fillRect(px, 0, seg, 13);
+      ctx.strokeStyle = "rgba(90,70,40,0.9)";
+      ctx.lineWidth = 1.6;
+      ctx.strokeRect(px + 0.7, 0.7, seg - 1.4, 11.6);
+    }
+    // Cracks
+    ctx.strokeStyle = "rgba(60,42,20,0.95)";
+    ctx.lineWidth = 1.8;
+    ctx.lineCap = "round";
+    const seed = Math.round(x / 10);
+    for (let i = 0; i < 4; i++) {
+      const cx0 = 12 + hash(seed, i * 3) * (w - 24);
+      ctx.beginPath();
+      ctx.moveTo(cx0, 1);
+      ctx.lineTo(cx0 + (hash(seed, i * 5) - 0.5) * 16, 6);
+      ctx.lineTo(cx0 + (hash(seed, i * 7) - 0.5) * 22, 12);
+      ctx.stroke();
+    }
+    // Warning stripe on the front edge
+    ctx.fillStyle = "#c0392b";
+    for (let px = 4; px < w - 8; px += 22) {
+      poly(ctx, [[px, 13], [px + 9, 13], [px + 5, 19], [px - 4, 19]], "#c0392b", false);
+    }
+    ctx.fillStyle = "rgba(255,246,220,0.55)";
+    ctx.fillRect(0, 0, w, 2.6);
+  }
+  ctx.restore();
+}
+
+/**
+ * Gate goal: heavy wooden double doors in a frame. While enemies remain
+ * the doors are barred shut with a seal; once all are defeated they slide
+ * open (open01 0..1) revealing a blinking golden doorway region.
+ */
+export function drawGoalGateCanvas(
+  ctx: Ctx, gx: number, gy: number, open01: number, time: number, remaining: number,
+) {
+  const W = 118;
+  const H = 196;
+  const x0 = gx - W / 2;
+  const y0 = gy - H;
+  ctx.save();
+  // Doorway darkness / blinking open region
+  const blink = 0.55 + Math.sin(time * 5.2) * 0.35;
+  ctx.fillStyle = "#241a10";
+  ctx.fillRect(x0 + 14, y0 + 26, W - 28, H - 26);
+  if (open01 > 0.05) {
+    const g = ctx.createLinearGradient(0, y0 + 26, 0, gy);
+    g.addColorStop(0, `rgba(255,224,140,${0.75 * blink * open01})`);
+    g.addColorStop(1, `rgba(255,180,80,${0.95 * blink * open01})`);
+    ctx.fillStyle = g;
+    ctx.fillRect(x0 + 14, y0 + 26, W - 28, H - 26);
+    // Sparkles in the doorway
+    ctx.fillStyle = `rgba(255,248,220,${blink})`;
+    for (let i = 0; i < 7; i++) {
+      const sx = x0 + 26 + hash(i, 31) * (W - 52);
+      const sy = gy - 16 - ((time * 34 + hash(i, 37) * 150) % 150);
+      ellipse(ctx, sx, sy, 2.6, 2.6);
+      ctx.fill();
+    }
+  }
+  // Doors slide into the frame as open01 grows
+  const doorW = (W - 28) / 2;
+  const slide = doorW * open01;
+  for (const side of [-1, 1] as const) {
+    const dx = side < 0 ? x0 + 14 - slide : x0 + 14 + doorW + slide;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x0 + 10, y0 + 22, W - 20, H - 22);
+    ctx.clip();
+    const g = ctx.createLinearGradient(dx, 0, dx + doorW, 0);
+    g.addColorStop(0, "#7d5527");
+    g.addColorStop(0.5, "#96693a");
+    g.addColorStop(1, "#6d4a26");
+    ctx.fillStyle = g;
+    ctx.fillRect(dx, y0 + 26, doorW, H - 26);
+    ctx.strokeStyle = "rgba(50,32,14,0.85)";
+    ctx.lineWidth = 2;
+    for (let i = 1; i < 3; i++) {
+      ctx.beginPath();
+      ctx.moveTo(dx + (i * doorW) / 3, y0 + 26);
+      ctx.lineTo(dx + (i * doorW) / 3, gy);
+      ctx.stroke();
+    }
+    ctx.fillStyle = "#3c3f45";
+    ctx.fillRect(dx, y0 + 58, doorW, 8);
+    ctx.fillRect(dx, gy - 42, doorW, 8);
+    ctx.fillStyle = "#c9a227";
+    for (const sy of [y0 + 62, gy - 38]) {
+      for (let i = 0; i < 3; i++) {
+        ellipse(ctx, dx + 8 + i * (doorW - 16) / 2, sy, 2.4, 2.4);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+  // Bar + seal while closed
+  if (open01 < 0.6) {
+    ctx.save();
+    ctx.globalAlpha = 1 - open01 / 0.6;
+    ctx.fillStyle = "#4c3319";
+    ctx.fillRect(x0 + 6, gy - 96, W - 12, 15);
+    ctx.strokeStyle = OUTLINE;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x0 + 6, gy - 96, W - 12, 15);
+    // Paper seal with 封
+    ctx.fillStyle = "#f6efdb";
+    rr(ctx, gx - 17, gy - 128, 34, 62, 3);
+    ctx.fill();
+    ctx.strokeStyle = "#a93226";
+    ctx.lineWidth = 2.4;
+    ctx.stroke();
+    ctx.fillStyle = "#a93226";
+    ctx.font = "bold 26px 'Hiragino Mincho ProN', 'Yu Mincho', serif";
+    ctx.textAlign = "center";
+    ctx.fillText("封", gx, gy - 96);
+    ctx.font = "bold 13px 'Hiragino Kaku Gothic ProN', sans-serif";
+    ctx.fillText(`残り${remaining}体`, gx, gy - 76);
+    ctx.restore();
+  }
+  // Frame pillars + lintel + tiled cap
+  for (const side of [-1, 1] as const) {
+    const px = gx + side * (W / 2 - 8);
+    const grad = ctx.createLinearGradient(px - 9, 0, px + 9, 0);
+    grad.addColorStop(0, "#4c3319");
+    grad.addColorStop(0.5, "#7d5527");
+    grad.addColorStop(1, "#4c3319");
+    ctx.fillStyle = grad;
+    ctx.fillRect(px - 9, y0 + 18, 18, H - 18);
+    ctx.strokeStyle = OUTLINE;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(px - 9, y0 + 18, 18, H - 18);
+    ctx.fillStyle = "#3c3f45";
+    ctx.fillRect(px - 11, gy - 16, 22, 16);
+    ctx.strokeRect(px - 11, gy - 16, 22, 16);
+  }
+  ctx.fillStyle = "#5d4023";
+  ctx.fillRect(x0 - 12, y0 + 8, W + 24, 18);
+  ctx.strokeStyle = OUTLINE;
+  ctx.lineWidth = 2;
+  ctx.strokeRect(x0 - 12, y0 + 8, W + 24, 18);
+  poly(ctx, [
+    [x0 - 22, y0 + 10], [x0 - 12, y0 - 8], [gx, y0 - 18],
+    [x0 + W + 12, y0 - 8], [x0 + W + 22, y0 + 10], [x0 + W + 8, y0 + 16], [x0 - 8, y0 + 16],
+  ], "#3d4c63");
+  ctx.fillStyle = "#d4a017";
+  ellipse(ctx, x0 - 16, y0 + 2, 4, 5); ctx.fill();
+  ellipse(ctx, x0 + W + 16, y0 + 2, 4, 5); ctx.fill();
+  // Plaque
+  ctx.fillStyle = "#1e3a5f";
+  rr(ctx, gx - 30, y0 + 28, 60, 24, 3);
+  ctx.fill();
+  ctx.strokeStyle = "#c9a227";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.fillStyle = "#f5efe0";
+  ctx.font = "bold 16px 'Hiragino Mincho ProN', 'Yu Mincho', serif";
+  ctx.textAlign = "center";
+  ctx.fillText(open01 > 0.6 ? "ゴール" : "門", gx, y0 + 46);
+  ctx.restore();
+}
+
+// ---------------------------------------------------------------------------
+// Kite ninja （凧忍者）: rides a big diamond kite, hangs below it and drops
+// fire. Drawn in both graphics modes (no sprite-sheet equivalent).
+// cx/bottom = ninja body centre / feet, matching the enemy hitbox.
+// ---------------------------------------------------------------------------
+export interface KitePose {
+  cx: number; bottom: number; dir: 1 | -1;
+  state: string; animT: number; vx: number; vy: number;
+  flash: boolean; time: number;
+  /** 0..1 fire-drop telegraph charge (fireball grows in hand). */
+  charge: number;
+}
+
+export function drawKiteNinjaCanvas(ctx: Ctx, e: KitePose) {
+  const c = (normal: string) => (e.flash ? "#ffffff" : normal);
+  const dead = e.state === "dead";
+  ctx.save();
+  ctx.translate(e.cx, e.bottom);
+  if (dead) ctx.rotate(Math.min(1, e.animT * 2.2) * 2.4 * e.dir);
+  ctx.scale(e.dir, 1);
+  const sway = Math.sin(e.time * 2.1 + e.cx * 0.01) * 3;
+  const tilt = Math.max(-0.22, Math.min(0.22, e.vx * 0.0009)) + Math.sin(e.time * 1.7) * 0.04;
+  // Kite (diamond, above the ninja)
+  ctx.save();
+  ctx.translate(sway, -118);
+  ctx.rotate(tilt);
+  poly(ctx, [[0, -52], [58, -6], [0, 44], [-58, -6]], c("#e8e0c8"));
+  poly(ctx, [[0, -52], [58, -6], [0, -6]], c("#c0392b"));
+  poly(ctx, [[0, 44], [-58, -6], [0, -6]], c("#24406b"));
+  ctx.strokeStyle = "rgba(70,50,26,0.85)";
+  ctx.lineWidth = 2.4;
+  ctx.beginPath();
+  ctx.moveTo(0, -52); ctx.lineTo(0, 44);
+  ctx.moveTo(-58, -6); ctx.lineTo(58, -6);
+  ctx.stroke();
+  ctx.fillStyle = c("#f5efe0");
+  ellipse(ctx, 0, -26, 13, 13); ctx.fill();
+  ctx.strokeStyle = OUTLINE; ctx.lineWidth = 1.8; ctx.stroke();
+  ctx.fillStyle = c("#c0392b");
+  ellipse(ctx, 0, -26, 6, 6); ctx.fill();
+  // Tail streamers
+  ctx.strokeStyle = c("#c0392b");
+  ctx.lineWidth = 3;
+  ctx.lineCap = "round";
+  for (const off of [-16, 0, 16]) {
+    ctx.beginPath();
+    ctx.moveTo(off * 0.4, 40);
+    ctx.quadraticCurveTo(off + Math.sin(e.time * 6 + off) * 6, 62, off * 1.4 + Math.sin(e.time * 7 + off) * 9, 84);
+    ctx.stroke();
+  }
+  ctx.restore();
+  // Strings from kite corners to the ninja's hands
+  ctx.strokeStyle = "rgba(90,70,44,0.9)";
+  ctx.lineWidth = 1.8;
+  ctx.beginPath();
+  ctx.moveTo(sway - 52, -122); ctx.lineTo(-13, -52);
+  ctx.moveTo(sway + 52, -122); ctx.lineTo(13, -52);
+  ctx.moveTo(sway, -76); ctx.lineTo(0, -56);
+  ctx.stroke();
+  // Ninja body hanging below (legs tucked, scarf trailing)
+  const GARB = c("#232946");
+  const GARB_D = c("#171c31");
+  const SKIN = c("#e8b58c");
+  // Scarf
+  ctx.strokeStyle = c("#c0392b");
+  ctx.lineWidth = 5;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(-6, -52);
+  ctx.quadraticCurveTo(-26, -46 + Math.sin(e.time * 8) * 4, -38, -34 + Math.sin(e.time * 9) * 5);
+  ctx.stroke();
+  // Legs (tucked, tabi)
+  limb(ctx, -4, -22, -12, -8, 9, GARB_D);
+  limb(ctx, 6, -22, 12, -10, 9, GARB_D);
+  ctx.fillStyle = c("#e8e0c8");
+  ellipse(ctx, -13, -6, 6, 3.6); ctx.fill();
+  ellipse(ctx, 13, -8, 6, 3.6); ctx.fill();
+  // Torso
+  poly(ctx, [[-13, -56], [13, -56], [10, -20], [-10, -20]], GARB);
+  ctx.fillStyle = c("#c0392b");
+  ctx.fillRect(-11, -30, 22, 6);
+  // Arms up holding the strings
+  limb(ctx, -9, -52, -15, -66, 8, GARB);
+  limb(ctx, 9, -52, 15, -66, 8, GARB);
+  ctx.fillStyle = SKIN;
+  ellipse(ctx, -15, -67, 4.4, 4.4); ctx.fill();
+  ellipse(ctx, 15, -67, 4.4, 4.4); ctx.fill();
+  // Head with hood + mask, eyes visible
+  ctx.fillStyle = GARB;
+  ellipse(ctx, 2, -66, 13, 14); ctx.fill();
+  ctx.strokeStyle = OUTLINE; ctx.lineWidth = 2; ctx.stroke();
+  ctx.fillStyle = SKIN;
+  ctx.fillRect(-4, -72, 17, 8);
+  ctx.fillStyle = "#26303f";
+  ellipse(ctx, 5, -68, 2, 2.6); ctx.fill();
+  ellipse(ctx, 11, -68, 2, 2.6); ctx.fill();
+  ctx.fillStyle = c("#c0392b");
+  ctx.fillRect(-11, -80, 26, 6);
+  // Fireball charging in the front hand during the telegraph
+  if (e.charge > 0 && !dead) {
+    const fx = 24;
+    const fy = -38;
+    const r = 5 + e.charge * 11;
+    const glow = ctx.createRadialGradient(fx, fy, 2, fx, fy, r * 2.6);
+    glow.addColorStop(0, "rgba(255,200,100,0.85)");
+    glow.addColorStop(1, "rgba(255,120,40,0)");
+    ctx.fillStyle = glow;
+    ctx.fillRect(fx - r * 2.6, fy - r * 2.6, r * 5.2, r * 5.2);
+    flame(ctx, fx, fy + r * 0.7, r / 13, e.time, e.cx);
+    limb(ctx, 9, -50, fx - 4, fy + 4, 8, GARB);
+  }
+  ctx.restore();
+}
+
+// ---------------------------------------------------------------------------
+// Hanzo （半蔵） boss: lean ninja master — dark indigo garb, mask and hood,
+// red scarf, kusarigama (chain sickle) in hand. States mirror the boss AI:
+// idle / intro / chase / windup / strike / chainWindup / chain /
+// fireWindup / leapWindup / leap / recover / stun / dead.
+// The chain itself is drawn by the game (world-space entity).
+// ---------------------------------------------------------------------------
+export function drawHanzoCanvas(ctx: Ctx, e: BossPose) {
+  const c = (normal: string) => (e.flash ? "#ffffff" : normal);
+  const GARB = c("#232946");
+  const GARB_D = c("#171c31");
+  const SKIN = c("#e8b58c");
+  const RED = c("#c0392b");
+  const dead = e.state === "dead";
+  const moving = Math.abs(e.vx) > 24 && !dead;
+  const runPh = e.animT * (moving ? 11 : 3);
+  const bob = moving ? Math.abs(Math.sin(runPh)) * 3 : Math.sin(e.time * 2.4) * 1.6;
+  const crouch = e.state === "chainWindup" || e.state === "leapWindup" || e.state === "windup"
+    ? 7 : e.state === "stun" ? 5 : 0;
+  const airborne = e.state === "leap";
+
+  ctx.save();
+  ctx.translate(e.cx, e.bottom);
+  if (dead) {
+    const k = Math.min(1, e.stateT * 1.7);
+    ctx.rotate(1.45 * k * k * e.dir);
+  }
+  ctx.scale(e.dir, 1);
+  ctx.translate(0, -bob + crouch);
+
+  // Phase-2 aura
+  if (e.phase2 && !dead) {
+    for (let i = 0; i < 5; i++) {
+      const fx = -26 + i * 13 + Math.sin(e.time * 9 + i * 2) * 3;
+      flame(ctx, fx, -2, 0.85, e.time, i * 7 + e.cx * 0.01);
+    }
+  }
+  // Scarf trailing behind
+  ctx.strokeStyle = RED;
+  ctx.lineWidth = 6;
+  ctx.lineCap = "round";
+  const scarfWave = Math.sin(e.time * 7) * 5;
+  ctx.beginPath();
+  ctx.moveTo(-8, -74);
+  ctx.quadraticCurveTo(-34, -68 + scarfWave, -52, -52 + scarfWave * 1.4);
+  ctx.stroke();
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(-8, -70);
+  ctx.quadraticCurveTo(-30, -60 - scarfWave, -44, -44 - scarfWave);
+  ctx.stroke();
+  // Legs: run cycle / leap tuck / stance
+  const legSwing = airborne ? 0 : moving ? Math.sin(runPh) * 17 : 7;
+  const kneeLift = airborne ? 16 : moving ? Math.max(0, Math.sin(runPh + 1.2)) * 9 : 2;
+  limb(ctx, -3, -38, -6 - legSwing * 0.6, -18 - kneeLift * 0.4, 10, GARB_D);
+  limb(ctx, -6 - legSwing * 0.6, -18 - kneeLift * 0.4, -8 - legSwing, -2, 9, GARB_D);
+  limb(ctx, 5, -38, 8 + legSwing * 0.6, -18 - kneeLift, 10, GARB);
+  limb(ctx, 8 + legSwing * 0.6, -18 - kneeLift, 10 + legSwing, airborne ? -14 : -2, 9, GARB);
+  ctx.fillStyle = c("#e8e0c8");
+  ellipse(ctx, -8 - legSwing + 3, -2, 7, 3.6); ctx.fill();
+  ellipse(ctx, 10 + legSwing + 3, airborne ? -13 : -2, 7, 3.6); ctx.fill();
+  // Torso with cross straps + belt pouches
+  poly(ctx, [[-15, -80], [15, -80], [12, -36], [-12, -36]], GARB);
+  ctx.strokeStyle = c("#4a5578");
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(-13, -78); ctx.lineTo(12, -44);
+  ctx.moveTo(13, -78); ctx.lineTo(-12, -44);
+  ctx.stroke();
+  ctx.fillStyle = RED;
+  ctx.fillRect(-13, -44, 26, 7);
+  ctx.fillStyle = c("#5d4023");
+  rr(ctx, -16, -38, 11, 10, 2); ctx.fill();
+  rr(ctx, 6, -38, 11, 10, 2); ctx.fill();
+  // Back arm (holds the chain coil)
+  const backArm: [number, number] = e.state === "fireWindup" ? [-20, -96] : [-22, -56];
+  limb(ctx, -11, -76, backArm[0], backArm[1], 9, GARB_D);
+  ctx.fillStyle = SKIN;
+  ellipse(ctx, backArm[0], backArm[1], 4.6, 4.6); ctx.fill();
+  // Chain coil in back hand
+  ctx.strokeStyle = c("#9aa4b2");
+  ctx.lineWidth = 2.6;
+  for (let i = 0; i < 3; i++) {
+    ctx.beginPath();
+    ctx.arc(backArm[0], backArm[1] + 7 + i * 2, 7 - i * 1.6, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  // Front arm + kusarigama sickle, posed per state
+  let hand: [number, number] = [24, -62];
+  let sickleAng = -0.5;
+  if (e.state === "windup") { hand = [16, -92]; sickleAng = -2.2; }
+  else if (e.state === "strike") { hand = [34, -58]; sickleAng = 0.7; }
+  else if (e.state === "chainWindup") {
+    // Whirling the sickle overhead before the throw
+    const a = e.time * 22;
+    hand = [10 + Math.cos(a) * 16, -88 + Math.sin(a) * 10];
+    sickleAng = a + 1.2;
+  } else if (e.state === "chain") { hand = [30, -66]; sickleAng = 0.2; }
+  else if (e.state === "fireWindup") { hand = [22, -98]; sickleAng = -1.4; }
+  else if (e.state === "leap" || e.state === "leapWindup") { hand = [26, -84]; sickleAng = -0.9; }
+  else if (e.state === "stun") { hand = [18, -44]; sickleAng = 1.1; }
+  limb(ctx, 11, -76, hand[0], hand[1], 9, GARB);
+  ctx.fillStyle = SKIN;
+  ellipse(ctx, hand[0], hand[1], 4.8, 4.8); ctx.fill();
+  // Sickle: short handle + curved blade
+  ctx.save();
+  ctx.translate(hand[0], hand[1]);
+  ctx.rotate(sickleAng);
+  ctx.strokeStyle = c("#5d4023");
+  ctx.lineWidth = 4.4;
+  ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(-4, 10); ctx.lineTo(2, -8); ctx.stroke();
+  ctx.strokeStyle = c("#dfe7ee");
+  ctx.lineWidth = 5;
+  ctx.beginPath();
+  ctx.moveTo(2, -8);
+  ctx.quadraticCurveTo(20, -16, 30, -4);
+  ctx.stroke();
+  ctx.strokeStyle = "rgba(38,48,63,0.6)";
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.moveTo(2, -5);
+  ctx.quadraticCurveTo(18, -12, 28, -2);
+  ctx.stroke();
+  ctx.restore();
+  // Fireball gathering overhead during 火遁 windup
+  if (e.state === "fireWindup" && !dead) {
+    const r = 12 + Math.sin(e.time * 14) * 3;
+    const glow = ctx.createRadialGradient(2, -122, 3, 2, -122, r * 3);
+    glow.addColorStop(0, "rgba(255,200,100,0.9)");
+    glow.addColorStop(1, "rgba(255,110,40,0)");
+    ctx.fillStyle = glow;
+    ctx.fillRect(2 - r * 3, -122 - r * 3, r * 6, r * 6);
+    flame(ctx, 2, -108, 1.5, e.time, e.cx * 0.01);
+  }
+  // Head: hood, mask, headband with metal plate, sharp eyes
+  ctx.fillStyle = GARB;
+  ellipse(ctx, 3, -92, 14.5, 15.5); ctx.fill();
+  ctx.strokeStyle = OUTLINE; ctx.lineWidth = 2; ctx.stroke();
+  ctx.fillStyle = SKIN;
+  ctx.fillRect(-5, -99, 19, 9);
+  ctx.fillStyle = "#1c2138";
+  const eyeY = -94.5;
+  ctx.beginPath();
+  ctx.moveTo(3, eyeY - 2); ctx.lineTo(9, eyeY + 0.5); ctx.lineTo(3, eyeY + 2.4);
+  ctx.closePath(); ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(11, eyeY - 2); ctx.lineTo(15.5, eyeY + 0.5); ctx.lineTo(11, eyeY + 2.4);
+  ctx.closePath(); ctx.fill();
+  // Headband + plate + tails
+  ctx.fillStyle = RED;
+  ctx.fillRect(-12, -106, 30, 7);
+  ctx.fillStyle = c("#cfd8e2");
+  rr(ctx, 0, -107, 15, 9, 2); ctx.fill();
+  ctx.strokeStyle = OUTLINE; ctx.lineWidth = 1.6; ctx.stroke();
+  ctx.fillStyle = "#26303f";
+  ctx.font = "bold 8px sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText("忍", 7.5, -99.5);
+  ctx.strokeStyle = RED;
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(-11, -103);
+  ctx.quadraticCurveTo(-24, -96 + scarfWave * 0.6, -30, -84 + scarfWave);
+  ctx.stroke();
+  // Kunai holster on the thigh
+  ctx.fillStyle = c("#3c3f45");
+  rr(ctx, 12, -34, 7, 14, 2); ctx.fill();
+  ctx.restore();
 }

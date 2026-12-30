@@ -178,6 +178,47 @@ export class Sfx {
     this.noiseBurst(0.34, "bandpass", 420, 2400, 0.4, 0, 1.2);
   }
 
+  // Fire charging in a kite ninja's / Hanzo's hand: rising crackle.
+  fireCharge() {
+    this.noiseBurst(0.45, "bandpass", 600, 2400, 0.16, 0, 1.8);
+    this.tone(300, 720, 0.4, "sawtooth", 0.05);
+  }
+  // Dropped / raining fireball whoosh.
+  fireDrop() {
+    this.noiseBurst(0.4, "bandpass", 1600, 420, 0.3, 0, 1.1);
+  }
+  // Flame patch igniting on the floor.
+  flameIgnite() {
+    this.noiseBurst(0.34, "lowpass", 2400, 500, 0.42);
+    this.tone(180, 70, 0.26, "triangle", 0.3);
+  }
+  // Chain sickle whirling overhead.
+  chainWhirl() {
+    this.noiseBurst(0.5, "bandpass", 2800, 1200, 0.16, 0, 3.2);
+    this.tone(2100, 1500, 0.4, "sine", 0.045);
+  }
+  // Chain sickle thrown: metallic zip.
+  chainThrow() {
+    this.noiseBurst(0.26, "highpass", 3200, 6400, 0.2, 0, 1.4);
+    this.tone(1700, 2600, 0.18, "square", 0.06);
+  }
+  // Falling floor creaking underfoot.
+  creak() {
+    this.tone(140, 90, 0.3, "sawtooth", 0.1);
+    this.noiseBurst(0.24, "bandpass", 500, 260, 0.14, 0.02, 2.4);
+  }
+  // Falling floor giving way.
+  platformFall() {
+    this.noiseBurst(0.4, "bandpass", 900, 240, 0.32, 0, 1.2);
+    this.tone(220, 60, 0.38, "triangle", 0.28);
+  }
+  // Gate doors grinding open.
+  gateOpen() {
+    this.noiseBurst(0.9, "lowpass", 700, 220, 0.4);
+    this.tone(82, 55, 0.9, "sawtooth", 0.22);
+    [523, 659, 784].forEach((f, i) => this.tone(f, f, 0.3, "triangle", 0.22, 0.35 + i * 0.14));
+  }
+
   clear() {
     // Pentatonic jingle (miyako-bushi-ish)
     [523, 587, 698, 784, 1046].forEach((f, i) => this.tone(f, f, 0.28, "triangle", 0.3, i * 0.13));
