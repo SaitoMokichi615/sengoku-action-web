@@ -18,6 +18,7 @@ import { Editor, type EditorInitial } from "./Editor";
 import { AdminEditor } from "./AdminEditor";
 import { adminApi, type DraftsResponse } from "./adminDrafts";
 import { effectiveBossParams, type BossKind, type BossParams } from "./bossParams";
+import { FullscreenButton, setupPwa } from "./pwa";
 // Standalone edition: title illustrations are plain files under
 // assets/media/ next to index.html (not bundled). If they have not been
 // uploaded yet the <img> hides itself on error and the title screen
@@ -284,6 +285,10 @@ function dpadSourcesForPoint(
 }
 
 export function App() {
+  // Standalone (GitHub Pages) build only: manifest / service
+  // worker for home-screen standalone launch. No-op inside the
+  // space WebView iframe (see pwa.tsx).
+  useEffect(() => { setupPwa(); }, []);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const gameRef = useRef<Game | null>(null);
   const sfxRef = useRef<Sfx | null>(null);
@@ -1353,7 +1358,7 @@ export function App() {
       onDragStart={(e) => e.preventDefault()}
     >
       {/* Top black band: HUD */}
-      <div className="flex shrink-0 items-center justify-between gap-1.5 bg-black px-2 pb-1.5 pt-2 sm:gap-2 sm:px-3">
+      <div className="game-hud flex shrink-0 items-center justify-between gap-1.5 bg-black px-2 pb-1.5 pt-2 sm:gap-2 sm:px-3">
         <div className="flex min-w-0 items-center gap-2">
           {phase !== "title" ? (
             <span aria-label={`体力 ${hud.hp} / ${hud.maxHp}`}
@@ -1645,6 +1650,9 @@ export function App() {
                 className="rounded-lg bg-white/15 px-6 py-3 font-bold text-white ring-1 ring-white/40 active:scale-95">
                 ステージ選択へ
               </button>
+              {/* Standalone build only: enter/leave trial fullscreen
+                  (hides the address bar) without leaving the stage. */}
+              <FullscreenButton className="rounded-lg bg-white/15 px-6 py-3 font-bold text-white ring-1 ring-white/40 active:scale-95" />
             </div>
           </div>
         </div>
@@ -1695,6 +1703,11 @@ export function App() {
               <p className="text-xs font-semibold text-white/85 [text-shadow:0_1px_8px_rgba(0,0,0,0.95)]">
                 ♪ 開始でBGMが流れ、ステージ選択へ進みます
               </p>
+              {/* Standalone build only (hidden in the space WebView):
+                  trial fullscreen to hide the browser address bar.
+                  Exit via the pause menu's button, Esc, or the
+                  browser's back gesture. */}
+              <FullscreenButton className="rounded-xl bg-black/55 px-5 py-2 text-sm font-bold text-white ring-1 ring-white/50 transition active:scale-95" />
             </div>
           </div>
         </div>

@@ -111,20 +111,33 @@ BGM: ayato sound create
 | `bgm-stage3.mp3` | `assets/media/bgm-stage3.mp3` | アップロード済み（再アップロード不要） |
 | `bgm-stage4.mp3` | `assets/media/bgm-stage4.mp3` | アップロード済み（再アップロード不要） |
 | `bgm-stage5.mp3` | `assets/media/bgm-stage5.mp3` | アップロード済み（再アップロード不要） |
-| `title-illustration.webp` | `assets/media/title-illustration.webp` | **要アップロード**（タイトル画面・横向き。前回から変更なし） |
-| `title-illustration-portrait.webp` | `assets/media/title-illustration-portrait.webp` | **要アップロード**（タイトル画面・縦向き。前回から変更なし） |
-| `pixel-atlas.png` | `assets/media/pixel-atlas.png` | **要アップロード**（将来の素材版用。現在のCanvas版では読み込まれません。前回から変更なし） |
+| `title-illustration.webp` | `assets/media/title-illustration.webp` | アップロード済み（タイトル画面・横向き。再アップロード不要） |
+| `title-illustration-portrait.webp` | `assets/media/title-illustration-portrait.webp` | アップロード済み（タイトル画面・縦向き。再アップロード不要） |
+| `pixel-atlas.png` | `assets/media/pixel-atlas.png` | アップロード済み（将来の素材版用。現在のCanvas版では読み込まれません。再アップロード不要） |
+| `icon-192.png` | `icon-192.png`（リポジトリ直下） | **要アップロード**（PWAアイコン） |
+| `icon-512.png` | `icon-512.png`（リポジトリ直下） | **要アップロード**（PWAアイコン） |
+| `icon-maskable-512.png` | `icon-maskable-512.png`（リポジトリ直下） | **要アップロード**（PWAアイコン・maskable） |
 
 旧素材版の `atlas.png` / `hero-atlas.png` は現在のコードでは使われていません。リポジトリに残っていても害はありません（削除は任意です）。
 
-手順:
+手順（PWAアイコン3枚）:
 
-1. GitHubでリポジトリの `assets/media` フォルダを開く
+1. GitHubでリポジトリの直下（ルート）を開く
 2. 「Add file」→「Upload files」を選ぶ
-3. 要アップロードの3ファイルをドラッグ＆ドロップする
+3. アイコン3ファイル（`icon-192.png` / `icon-512.png` / `icon-maskable-512.png`）をドラッグ＆ドロップする
 4. 「Commit changes」で確定する
 
-アップロード前でもゲームは起動して遊べます。その場合はタイトル画面のイラストが表示されず黒背景にタイトルと「開始」ボタンだけが出ます（BGMはアップロード済みなので鳴ります）。アップロード後にページを再読み込みするとイラストが表示されます。
+アイコンのアップロード前でもゲームは起動して遊べます（ホーム画面追加時のアイコンが既定のものになるだけです）。
+
+## スマホでアドレスバーなしで遊ぶ（PWA・全画面ボタン）
+
+GitHub Pages版はPWA対応です（`manifest.webmanifest` / `sw.js` / アイコン3枚。コード側は `src/pwa.tsx` がトップレベル表示かつhttpsのときだけ自動で有効化します）。
+
+1. GitHub Pages版をスマホのブラウザで開く
+2. ブラウザメニューから「ホーム画面に追加」／「アプリをインストール」を選ぶ
+3. ホーム画面のアイコンから起動すると、アドレスバーなしの全画面（standalone）で開きます
+
+ブラウザのタブ表示のままアドレスバーだけを消すことはできません。タブのまま隠したい場合は、タイトル画面／一時停止画面の「全画面表示（試行）」ボタン（Fullscreen API、単体版でのみ表示）を使ってください。解除は同じボタン・Esc・戻る操作です。実機・ブラウザ依存のため試行扱いです。
 
 ## GitHub Pagesでの公開
 
@@ -159,6 +172,11 @@ python3 -m http.server 8000
 ```
 .
 ├── index.html          # エントリ（assets/style.css と assets/game.js を読み込む）
+├── manifest.webmanifest # PWAマニフェスト（ホーム画面追加・standalone起動）
+├── sw.js               # PWA service worker（オフラインキャッシュ）
+├── icon-192.png        # PWAアイコン（バイナリ・手動アップロード）
+├── icon-512.png        # PWAアイコン（バイナリ・手動アップロード）
+├── icon-maskable-512.png # PWAアイコン maskable（バイナリ・手動アップロード）
 ├── assets/
 │   ├── game.js         # ビルド済みJS（Pages向け・管理画面コードなし。コミット対象）
 │   ├── style.css       # ビルド済みCSS（コミット対象）
