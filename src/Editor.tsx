@@ -2,10 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "./api";
 import {
-  GRID_ROWS, SLOPE_CELLS, TILE, cellKey, emptyLayers, layerOfKind, normalizeLayers,
-  validateCustomStage,
+  ENEMY_CELL_KINDS, GRID_ROWS, MAX_MAP_WIDTH_TILES, MIN_MAP_WIDTH_TILES,
+  POP_SPIKE_DEFAULT_LENGTH_TILES, POP_SPIKE_DEFAULT_PERIOD_SEC,
+  POP_SPIKE_KINDS, POP_SPIKE_MAX_LENGTH_TILES, POP_SPIKE_MAX_PERIOD_SEC,
+  POP_SPIKE_MIN_LENGTH_TILES, POP_SPIKE_MIN_PERIOD_SEC,
+  SLOPE_CELLS, TILE, cellKey, emptyLayers, findSlopeCovering, layerOfKind,
+  normalizeLayers, normalizeSpikeSetting, slopeConflictCells,
+  slopePlacementConflict, validateCustomStage,
   type CellKind, type CustomStageData, type LayerCells, type LayerId,
-  type Theme,
+  type SpikeSetting, type Theme,
 } from "./stages";
 import {
   drawDropSpikeCanvas, drawItemCanvas, drawPopSpikeCanvas, drawTrapCrateOverlay,
@@ -19,18 +24,28 @@ interface EditorProps {
   initial: EditorInitial;
   onBack: () => void;
   onTestPlay: (data: CustomStageData, savedId?: number) => void;
+  /** Admin-editor (preset draft) mode: custom title / banner / save. */
+  title?: string;
+  banner?: string;
+  saveLabel?: string;
+  savedMessage?: string;
+  onSave?: (data: CustomStageData) => Promise<void>;
+  extraWarnings?: (data: CustomStageData) => string[];
 }
 
-type Tool = CellKind | "erase" | "pan";
+type Tool = CellKind | "erase" | "pan" | "select";
+const isSpikeTool = (t: Tool): boolean =>
+  (POP_SPIKE_KINDS as readonly string[]).includes(t);
 
 const PALETTE: { group: string; items: { kind: Tool; label: string; color: string; glyph: string }[] }[] = [
   {
     group: "地形",
     items: [
-      { kind: "ground", label: "草地", color: "#69b455", glyph: "草" },
-      { kind: "groundBare", label: "無草土", color: "#86613c", glyph: "土" },
-      { kind: "stone", label: "石垣", color: "#9aa0a8", glyph: "石" },
-      { kind: "stoneBare", label: "無草石垣", color: "#767d88", glyph: "垣" },
+      // Grass-bearing blocks （草地 / 草あり石垣） were retired as
+      // elements; only bare dirt / stonework remain. Old saves with
+      // the retired kinds convert to these on load (bareCellKind).
+      { kind: "groundBare", label: "土", color: "#86613c", glyph: "土" },
+      { kind: "stoneBare", label: "石垣", color: "#767d88", glyph: "垣" },
       { kind: "roof", label: "瓦屋根", color: "#3d4c63", glyph: "瓦" },
       { kind: "crate", label: "木箱", color: "#c89a5e", glyph: "箱" },
       { kind: "trapCrate", label: "罠木箱", color: "#c0392b", glyph: "罠" },
@@ -44,13 +59,13 @@ const PALETTE: { group: string; items: { kind: Tool; label: string; color: strin
   {
     // Slopes: gentle (about 26.6 degrees, 2 tiles wide), 45 degrees
     // (1 tile), steep (about 63.4 degrees, 2 tiles tall), each rising
-    // to the right or left, in ground (grass) and stone. The placed
+    // to the right or left, in bare dirt and stone. The placed
     // cell is the top-left of the footprint; see the help text below
     // the grid for how the ends connect to flat ground.
     group: "坂",
     items: [
-      { kind: "slopeGroundGentleR", label: "土緩坂↗", color: "#69b455", glyph: "緩↗" },
-      { kind: "slopeGroundGentleL", label: "土緩坂↖", color: "#69b455", glyph: "緩↖" },
+      { kind: "slopeGroundGentleR", label: "土緩坂↗", color: "#9a7448", glyph: "緩↗" },
+      { kind: "slopeGroundGentleL", label: "土緩坂↖", color: "#9a7448", glyph: "緩↖" },
       { kind: "slopeGround45R", label: "土45坂↗", color: "#86613c", glyph: "45↗" },
       { kind: "slopeGround45L", label: "土45坂↖", color: "#86613c", glyph: "45↖" },
       { kind: "slopeGroundSteepR", label: "土急坂↗", color: "#6d4e30", glyph: "急↗" },
@@ -91,6 +106,7 @@ const PALETTE: { group: string; items: { kind: Tool; label: string; color: strin
       { kind: "yoroi", label: "甲冑飾り", color: "#8c2f39", glyph: "鎧" },
       { kind: "gear", label: "歯車", color: "#8a6a42", glyph: "歯" },
       { kind: "nobori", label: "のぼり旗", color: "#24406b", glyph: "幟" },
+      { kind: "jinmaku", label: "陣幕", color: "#344a6e", glyph: "幕" },
       { kind: "bonfire", label: "焚き火", color: "#d35400", glyph: "焚" },
       { kind: "lantern", label: "石灯籠", color: "#8d9299", glyph: "籠" },
       { kind: "chest", label: "宝箱", color: "#7d4a21", glyph: "宝" },
@@ -111,6 +127,9 @@ const PALETTE: { group: string; items: { kind: Tool; label: string; color: strin
       { kind: "ashigaru", label: "足軽", color: "#7a6248", glyph: "足" },
       { kind: "spear", label: "槍足軽", color: "#33548a", glyph: "槍" },
       { kind: "bow", label: "弓足軽", color: "#3c7350", glyph: "弓" },
+      { kind: "katanaElite", label: "上位刀足軽", color: "#6e3b2a", glyph: "刀上" },
+      { kind: "spearElite", label: "上位槍足軽", color: "#1f3a5f", glyph: "槍上" },
+      { kind: "bowElite", label: "上位弓足軽", color: "#234d33", glyph: "弓上" },
       { kind: "gun", label: "鉄砲足軽", color: "#96402c", glyph: "鉄" },
       { kind: "ninja", label: "忍者", color: "#232946", glyph: "忍" },
       { kind: "kite", label: "凧忍者", color: "#c0392b", glyph: "凧" },
@@ -128,24 +147,47 @@ const PALETTE: { group: string; items: { kind: Tool; label: string; color: strin
     group: "必須・道具",
     items: [
       { kind: "start", label: "スタート", color: "#24406b", glyph: "始" },
-      { kind: "goal", label: "ゴール門", color: "#d4a017", glyph: "門" },
+      { kind: "goal", label: "ゴール", color: "#d4a017", glyph: "光" },
+      { kind: "select", label: "棘を選択", color: "#5d6d8a", glyph: "選" },
       { kind: "erase", label: "消しゴム", color: "#e8e0c8", glyph: "消" },
       { kind: "pan", label: "スクロール", color: "#5d7f63", glyph: "↔" },
     ],
   },
 ];
 
+/**
+ * Which layer a palette tool belongs to, for filtering the palette to
+ * the active layer: background decor, terrain + slopes + gimmicks,
+ * enemies + start/goal, items. Erase / pan are layer-common (null,
+ * always shown); the spike-select tool only makes sense on terrain.
+ */
+function toolLayer(tool: Tool): LayerId | null {
+  if (tool === "erase" || tool === "pan") return null;
+  if (tool === "select") return "terrain";
+  return layerOfKind(tool);
+}
+
+/** First palette item of a layer (fallback tool after a layer switch). */
+function firstToolForLayer(layer: LayerId): Tool {
+  for (const group of PALETTE)
+    for (const item of group.items)
+      if (toolLayer(item.kind) === layer) return item.kind;
+  return "erase";
+}
+
 const ENEMY_GLYPH: Record<string, string> = {
   ashigaru: "足", spear: "槍", bow: "弓", gun: "鉄", ninja: "忍", kite: "凧",
+  katanaElite: "刀上", spearElite: "槍上", bowElite: "弓上",
 };
 const ENEMY_COLOR: Record<string, string> = {
   ashigaru: "#7a6248", spear: "#33548a", bow: "#3c7350", gun: "#96402c",
   ninja: "#232946", kite: "#c0392b",
+  katanaElite: "#6e3b2a", spearElite: "#1f3a5f", bowElite: "#234d33",
 };
 
 function drawCell(
   ctx: CanvasRenderingContext2D, kind: CellKind, x: number, y: number, s: number,
-  topExposed = true,
+  topExposed = true, spikeSetting?: SpikeSetting,
 ) {
   ctx.save();
   ctx.translate(x, y);
@@ -180,33 +222,47 @@ function drawCell(
       for (let ry = 30; ry < h; ry += 30) ctx.fillRect(0, ry, w, 5);
     }
     if (topExposed) {
-      ctx.fillStyle = "#69b455";
+      // Bare surface strip (topsoil / dressed stone), never grass.
+      ctx.fillStyle = slope.material === "stone" ? "#aeb4bc" : "#9a7448";
       ctx.beginPath();
       ctx.moveTo(0, yL); ctx.lineTo(w, yR); ctx.lineTo(w, yR + 12); ctx.lineTo(0, yL + 12);
       ctx.closePath(); ctx.fill();
-      ctx.strokeStyle = "#7cc465"; ctx.lineWidth = 4;
+      ctx.strokeStyle = slope.material === "stone" ? "#d3d8de" : "#c39a63";
+      ctx.lineWidth = 4;
       ctx.beginPath(); ctx.moveTo(0, yL + 1); ctx.lineTo(w, yR + 1); ctx.stroke();
     }
     ctx.restore();
     ctx.strokeStyle = "rgba(38,48,63,0.85)"; ctx.lineWidth = 2;
     ctx.beginPath(); ctx.moveTo(0, yL); ctx.lineTo(w, yR); ctx.stroke();
+    // Footprint outline, kept light: a heavy dashed box plus a solid
+    // anchor box used to cut across the slope surface and, next to a
+    // neighbouring slope, read as scissoring triangles. The dashed
+    // outline shows the occupied cells (gentle 2 wide / steep 2
+    // tall); a small corner tick marks the anchor cell (the eraser
+    // removes the slope from any footprint cell, so the anchor only
+    // needs a hint).
     ctx.setLineDash([6, 4]);
-    ctx.strokeStyle = "rgba(192,57,43,0.8)";
+    ctx.strokeStyle = "rgba(192,57,43,0.55)";
+    ctx.lineWidth = 1.6;
     ctx.strokeRect(1, 1, w - 2, h - 2);
     ctx.setLineDash([]);
     ctx.strokeStyle = "rgba(38,48,63,0.9)";
-    ctx.strokeRect(1, 1, 46, 46);
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.moveTo(1, 13); ctx.lineTo(1, 1); ctx.lineTo(13, 1);
+    ctx.stroke();
     ctx.restore();
     return;
   }
   switch (kind) {
     case "ground":
     case "groundBare":
+      // "ground" is the retired grass kind; normalizeLayers converts
+      // it to groundBare on load, this case is only a safety net.
       ctx.fillStyle = "#86613c"; ctx.fillRect(0, 0, 48, 48);
-      ctx.fillStyle = "rgba(70,48,26,0.35)"; ctx.fillRect(0, 30, 48, 5);
       if (topExposed) {
-        ctx.fillStyle = "#69b455"; ctx.fillRect(0, 0, 48, 13);
-        ctx.fillStyle = "#7cc465"; ctx.fillRect(0, 0, 48, 4);
+        ctx.fillStyle = "#9a7448"; ctx.fillRect(0, 0, 48, 11);
+        ctx.fillStyle = "#c39a63"; ctx.fillRect(0, 0, 48, 4);
       }
       break;
     case "stone":
@@ -215,8 +271,8 @@ function drawCell(
       ctx.strokeStyle = "rgba(58,66,78,0.8)"; ctx.lineWidth = 2;
       ctx.strokeRect(1, 1, 46, 22); ctx.strokeRect(1, 24, 22, 23); ctx.strokeRect(24, 24, 23, 23);
       if (topExposed) {
-        ctx.fillStyle = "#69b455"; ctx.fillRect(0, 0, 48, 11);
-        ctx.fillStyle = "#7cc465"; ctx.fillRect(0, 0, 48, 4);
+        ctx.fillStyle = "#aeb4bc"; ctx.fillRect(0, 0, 48, 9);
+        ctx.fillStyle = "#d3d8de"; ctx.fillRect(0, 0, 48, 4);
       }
       break;
     case "roof":
@@ -264,8 +320,22 @@ function drawCell(
     case "spikeUp": case "spikeDown": case "spikeLeft": case "spikeRight": {
       const dir = kind === "spikeUp" ? "up" : kind === "spikeDown" ? "down"
         : kind === "spikeLeft" ? "left" : "right";
-      // Fully extended preview so the thrust direction reads at a glance
-      drawPopSpikeCanvas(ctx, 0, 0, dir, 1, false);
+      const setting = normalizeSpikeSetting(spikeSetting);
+      // Fully extended preview at this spike's own length, so the
+      // reach into neighbouring cells reads at a glance.
+      drawPopSpikeCanvas(ctx, 0, 0, dir, 1, false, setting.lengthTiles);
+      if (setting.lengthTiles !== POP_SPIKE_DEFAULT_LENGTH_TILES ||
+          setting.periodSec !== POP_SPIKE_DEFAULT_PERIOD_SEC) {
+        ctx.fillStyle = "rgba(20,29,51,0.85)";
+        ctx.beginPath();
+        ctx.roundRect(2, 34, 44, 12, 3);
+        ctx.fill();
+        ctx.fillStyle = "#ffd75e";
+        ctx.font = "bold 9px sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(`${setting.lengthTiles}マス・${setting.periodSec.toFixed(1)}秒`, 24, 40.5);
+      }
       break;
     }
     case "barrel":
@@ -275,6 +345,18 @@ function drawCell(
       break;
     case "platform":
     case "bridge": {
+      if (kind === "platform") {
+        // X cross brace reaching the cell bottom, matching the game
+        // drawing (braces end one tile below the board top), so
+        // boards stacked in the editor already read as a yagura.
+        ctx.strokeStyle = "#6d4a26"; ctx.lineWidth = 4; ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.moveTo(8, 12); ctx.lineTo(40, 48);
+        ctx.moveTo(40, 12); ctx.lineTo(8, 48);
+        ctx.stroke();
+        ctx.fillStyle = "#4a4238";
+        ctx.beginPath(); ctx.arc(24, 30, 2.6, 0, Math.PI * 2); ctx.fill();
+      }
       ctx.fillStyle = "#d9ab6d"; ctx.fillRect(0, 2, 48, 10);
       ctx.strokeStyle = "#8a5f30"; ctx.lineWidth = 2; ctx.strokeRect(1, 3, 46, 8);
       if (kind === "bridge") {
@@ -339,6 +421,45 @@ function drawCell(
       ctx.beginPath();
       ctx.moveTo(13, -4); ctx.lineTo(42, 2); ctx.lineTo(13, 10); ctx.closePath(); ctx.fill();
       break;
+    case "jinmaku": {
+      // Camp curtain on poles, wider than its cell like the game art.
+      // Pole tops reach the sakura icon's canopy top (y≈-3), matching
+      // the in-game heights (both ~126px above the base).
+      ctx.strokeStyle = "#7a5a36"; ctx.lineWidth = 3.4; ctx.lineCap = "round";
+      for (const px of [-4, 24, 52]) {
+        ctx.beginPath(); ctx.moveTo(px, 48); ctx.lineTo(px, -3); ctx.stroke();
+      }
+      ctx.fillStyle = "#e9e2d0"; ctx.fillRect(-6, 3, 60, 40);
+      ctx.fillStyle = "#46597a";
+      for (const sx of [1, 18, 35]) ctx.fillRect(sx, 3, 9, 40);
+      ctx.fillStyle = "#a84a42";
+      for (const cx of [-2, 14, 30, 46]) {
+        ctx.beginPath(); ctx.ellipse(cx, 23, 3.8, 3.8, 0, 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.strokeStyle = "rgba(38,48,63,0.8)"; ctx.lineWidth = 1.8;
+      ctx.strokeRect(-6, 3, 60, 40);
+      break;
+    }
+    case "nobori": {
+      // Tall vertical banner; pole top matches the sakura / jinmaku
+      // height in game (~126px above the base), muted colours.
+      ctx.strokeStyle = "#7a5a36"; ctx.lineWidth = 3.6; ctx.lineCap = "round";
+      ctx.beginPath(); ctx.moveTo(14, 48); ctx.lineTo(14, -3); ctx.stroke();
+      ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.moveTo(14, 1); ctx.lineTo(38, 1); ctx.stroke();
+      ctx.fillStyle = "#c9a13c";
+      ctx.beginPath(); ctx.ellipse(14, -3, 2.6, 2.6, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#ece5d3"; ctx.fillRect(16, 1, 21, 41);
+      ctx.fillStyle = "#b04a40"; ctx.fillRect(16, 1, 21, 7);
+      ctx.beginPath(); ctx.ellipse(26.5, 19, 5.4, 5.4, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#ece5d3";
+      ctx.beginPath(); ctx.ellipse(26.5, 19, 2.7, 2.7, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#33506f";
+      ctx.fillRect(19, 31, 15, 3.4); ctx.fillRect(19, 37, 15, 3.4);
+      ctx.strokeStyle = "rgba(38,48,63,0.8)"; ctx.lineWidth = 1.8;
+      ctx.strokeRect(16, 1, 21, 41);
+      break;
+    }
     case "andon":
       // Paper lamp: glowing box on legs
       ctx.fillStyle = "#4c3319";
@@ -434,12 +555,12 @@ function drawCell(
       ctx.beginPath(); ctx.arc(0, 0, 5, 0, Math.PI * 2); ctx.fill();
       ctx.restore();
       break;
-    case "nobori": case "bonfire": case "lantern": case "chest":
+    case "bonfire": case "lantern": case "chest":
     case "yagura": case "shokudai": case "katanakake": case "byobu":
     case "bundai": case "bonsai": case "chaki": case "hibachi":
     case "fusuma": {
       const glyphs: Record<string, [string, string]> = {
-        nobori: ["幟", "#24406b"], bonfire: ["焚", "#d35400"],
+        bonfire: ["焚", "#d35400"],
         lantern: ["籠", "#8d9299"], chest: ["宝", "#7d4a21"],
         yagura: ["櫓", "#5d6d8a"], shokudai: ["燭", "#b8860b"],
         katanakake: ["刀", "#4c3319"], byobu: ["屏", "#c9a227"],
@@ -500,32 +621,42 @@ function drawCell(
       break;
     }
     case "goal": {
-      // Miniature of the in-game goal: gate frame + glowing yellow doorway
-      const glow = ctx.createLinearGradient(0, -34, 0, 48);
-      glow.addColorStop(0, "#ffe08c");
-      glow.addColorStop(1, "#ffb450");
-      ctx.fillStyle = glow;
-      ctx.fillRect(11, -30, 26, 78);
-      ctx.fillStyle = "#5d4023";
-      ctx.fillRect(5, -34, 7, 82);
-      ctx.fillRect(36, -34, 7, 82);
-      ctx.fillRect(2, -40, 44, 8);
-      ctx.fillStyle = "#3d4c63";
+      // Miniature of the glowing-ground goal: light pillar rising
+      // from a glowing pool on the ground, with a ゴール label.
+      const pillar = ctx.createLinearGradient(0, -44, 0, 48);
+      pillar.addColorStop(0, "rgba(255,232,160,0)");
+      pillar.addColorStop(1, "rgba(255,205,92,0.75)");
+      ctx.fillStyle = pillar;
       ctx.beginPath();
-      ctx.moveTo(-2, -40); ctx.lineTo(24, -50); ctx.lineTo(50, -40);
-      ctx.lineTo(44, -36); ctx.lineTo(4, -36);
+      ctx.moveTo(15, -44); ctx.lineTo(33, -44);
+      ctx.lineTo(42, 48); ctx.lineTo(6, 48);
       ctx.closePath(); ctx.fill();
-      ctx.strokeStyle = "rgba(38,48,63,0.9)"; ctx.lineWidth = 2;
-      ctx.strokeRect(5, -34, 7, 82);
-      ctx.strokeRect(36, -34, 7, 82);
-      ctx.fillStyle = "#1e3a5f";
-      ctx.fillRect(13, -27, 22, 13);
-      ctx.strokeStyle = "#c9a227"; ctx.lineWidth = 1.6;
-      ctx.strokeRect(13, -27, 22, 13);
-      ctx.fillStyle = "#f5efe0";
-      ctx.font = "bold 10px sans-serif";
+      ctx.save();
+      ctx.translate(24, 47);
+      ctx.scale(1, 0.26);
+      const pool = ctx.createRadialGradient(0, 0, 2, 0, 0, 30);
+      pool.addColorStop(0, "rgba(255,248,214,0.98)");
+      pool.addColorStop(0.55, "rgba(255,222,130,0.85)");
+      pool.addColorStop(1, "rgba(255,180,70,0)");
+      ctx.fillStyle = pool;
+      ctx.beginPath(); ctx.arc(0, 0, 30, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+      ctx.fillStyle = "#fff3c4";
+      for (const [sx, sy, r] of [[16, 18, 2.4], [31, 2, 2], [22, -18, 1.7]] as const) {
+        ctx.beginPath();
+        ctx.moveTo(sx, sy - r * 1.9); ctx.lineTo(sx + r * 0.55, sy - r * 0.55);
+        ctx.lineTo(sx + r * 1.9, sy); ctx.lineTo(sx + r * 0.55, sy + r * 0.55);
+        ctx.lineTo(sx, sy + r * 1.9); ctx.lineTo(sx - r * 0.55, sy + r * 0.55);
+        ctx.lineTo(sx - r * 1.9, sy); ctx.lineTo(sx - r * 0.55, sy - r * 0.55);
+        ctx.closePath(); ctx.fill();
+      }
+      ctx.font = "bold 11px sans-serif";
       ctx.textAlign = "center"; ctx.textBaseline = "middle";
-      ctx.fillText("ゴール", 24, -20);
+      ctx.lineWidth = 3.4;
+      ctx.strokeStyle = "rgba(90,58,10,0.9)";
+      ctx.strokeText("ゴール", 24, -34);
+      ctx.fillStyle = "#ffe9a8";
+      ctx.fillText("ゴール", 24, -34);
       break;
     }
     default: {
@@ -534,9 +665,15 @@ function drawCell(
       ctx.beginPath(); ctx.arc(24, 21, 18, 0, Math.PI * 2); ctx.fill();
       ctx.strokeStyle = "#26303f"; ctx.lineWidth = 2.4; ctx.stroke();
       ctx.fillStyle = "#ffffff";
-      ctx.font = "bold 19px sans-serif";
+      const glyph = ENEMY_GLYPH[kind] ?? "敵";
+      ctx.font = `bold ${glyph.length > 1 ? 14 : 19}px sans-serif`;
       ctx.textAlign = "center"; ctx.textBaseline = "middle";
-      ctx.fillText(ENEMY_GLYPH[kind] ?? "敵", 24, 22);
+      ctx.fillText(glyph, 24, 22);
+      if (kind.endsWith("Elite")) {
+        // Plain iron helmet arc over the disc, matching the in-game art
+        ctx.strokeStyle = "#3a3f47"; ctx.lineWidth = 5; ctx.lineCap = "round";
+        ctx.beginPath(); ctx.arc(24, 21, 18, Math.PI * 1.08, Math.PI * 1.92); ctx.stroke();
+      }
       ctx.strokeStyle = "#26303f"; ctx.lineWidth = 3.4; ctx.lineCap = "round";
       ctx.beginPath();
       ctx.moveTo(18, 40); ctx.lineTo(15, 47); ctx.moveTo(30, 40); ctx.lineTo(33, 47);
@@ -547,24 +684,68 @@ function drawCell(
   ctx.restore();
 }
 
-export function Editor({ initial, onBack, onTestPlay }: EditorProps) {
+export function Editor({ initial, onBack, onTestPlay, title, banner, saveLabel, savedMessage, onSave, extraWarnings }: EditorProps) {
   const [savedId, setSavedId] = useState<number | undefined>(initial.id);
   const [name, setName] = useState(initial.name);
   const [theme, setTheme] = useState<Theme>(initial.theme);
   const [widthTiles, setWidthTiles] = useState(initial.widthTiles);
   const [cells, setCells] = useState<LayerCells>(() => normalizeLayers(initial.cells));
   const [activeLayer, setActiveLayer] = useState<LayerId>("terrain");
-  const [tool, setTool] = useState<Tool>("ground");
+  const [tool, setTool] = useState<Tool>("groundBare");
   const [offsetX, setOffsetX] = useState(0); // world px
+  const [offsetY, setOffsetY] = useState(0); // world px
+  // Display zoom relative to the fit-height scale (1 = whole grid
+  // height visible, the original view). "fit" shrinks the whole map
+  // into the canvas for an overview. Zooming only changes the view:
+  // placement, erasing and scrolling all go through the same
+  // scale/offset transform, so they stay exact at any magnification.
+  const [zoom, setZoom] = useState<number | "fit">(1);
   const [message, setMessage] = useState<string>("");
   const [confirmClear, setConfirmClear] = useState(false);
   const [dirty, setDirty] = useState(false);
+  // Pop-up spike settings: the selected placed spike ("x,y") being
+  // edited in the settings panel, plus the settings the next placed
+  // spike will get. Defaults: 3 tiles reach, 2.4s period.
+  const [selectedSpike, setSelectedSpike] = useState<string | null>(null);
+  const [pendingSpike, setPendingSpike] = useState<SpikeSetting>({
+    lengthTiles: POP_SPIKE_DEFAULT_LENGTH_TILES,
+    periodSec: POP_SPIKE_DEFAULT_PERIOD_SEC,
+  });
+
+  // Last tool picked per layer, restored when switching back to it.
+  const layerToolsRef = useRef<Partial<Record<LayerId, Tool>>>({ terrain: "groundBare" });
+  // Palette shows only the active layer's items plus the common
+  // tools (erase / pan); groups left empty are dropped.
+  const visiblePalette = useMemo(
+    () => PALETTE
+      .map((group) => ({
+        group: group.group,
+        items: group.items.filter((item) => {
+          const layer = toolLayer(item.kind);
+          return layer === null || layer === activeLayer;
+        }),
+      }))
+      .filter((group) => group.items.length > 0),
+    [activeLayer],
+  );
+  const switchLayer = (layerId: LayerId) => {
+    if (layerId === activeLayer) return;
+    setActiveLayer(layerId);
+    // A tool that does not belong to the new layer (common tools
+    // excepted) is swapped for that layer's last-used / first item.
+    const current = toolLayer(tool);
+    if (current !== null && current !== layerId)
+      setTool(layerToolsRef.current[layerId] ?? firstToolForLayer(layerId));
+  };
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const [viewSize, setViewSize] = useState({ w: 800, h: 420 });
   const painting = useRef(false);
-  const panning = useRef<{ startClientX: number; startOffset: number } | null>(null);
+  const panning = useRef<{
+    startClientX: number; startClientY: number;
+    startOffsetX: number; startOffsetY: number;
+  } | null>(null);
   const lastCell = useRef<string>("");
 
   const queryClient = useQueryClient();
@@ -572,24 +753,32 @@ export function Editor({ initial, onBack, onTestPlay }: EditorProps) {
     () => ({ name: name.trim() || "マイステージ", theme, widthTiles, cells }),
     [name, theme, widthTiles, cells],
   );
-  const validation = useMemo(() => validateCustomStage(data), [data]);
+  const validation = useMemo(() => {
+    const v = validateCustomStage(data);
+    if (extraWarnings) v.warnings.push(...extraWarnings(data));
+    return v;
+  }, [data, extraWarnings]);
   const enemyCount = useMemo(
     () => Object.values(cells.enemy).filter((k) =>
-      ["ashigaru", "spear", "bow", "gun", "ninja", "kite"].includes(k)).length,
+      (ENEMY_CELL_KINDS as string[]).includes(k)).length,
     [cells],
   );
 
   const saveMutation = useMutation({
     mutationFn: async () => {
+      if (onSave) {
+        await onSave(data);
+        return null;
+      }
       if (savedId !== undefined) {
         return api.updateCustomStage({ id: savedId, ...data });
       }
       return api.createCustomStage(data);
     },
     onSuccess: (res) => {
-      setSavedId(res.stage.id);
+      if (res) setSavedId(res.stage.id);
       setDirty(false);
-      setMessage(`「${res.stage.name}」を保存しました`);
+      setMessage(savedMessage ?? `「${res?.stage.name ?? data.name}」を保存しました`);
       queryClient.invalidateQueries({ queryKey: ["customStages"] });
     },
     onError: (e) => setMessage(e instanceof Error ? e.message : "保存に失敗しました"),
@@ -607,10 +796,43 @@ export function Editor({ initial, onBack, onTestPlay }: EditorProps) {
     return () => ro.disconnect();
   }, []);
 
-  const scale = viewSize.h / (GRID_ROWS * TILE);
-  const viewWorldW = viewSize.w / Math.max(0.05, scale);
-  const maxOffset = Math.max(0, widthTiles * TILE - viewWorldW);
-  const clampedOffset = Math.min(offsetX, maxOffset);
+  const mapWorldW = widthTiles * TILE;
+  const mapWorldH = GRID_ROWS * TILE;
+  const baseScale = viewSize.h / mapWorldH;
+  const fitScale = Math.min(viewSize.w / mapWorldW, viewSize.h / mapWorldH);
+  const scale = zoom === "fit" ? fitScale : baseScale * zoom;
+  const effectiveZoom = baseScale > 0 ? scale / baseScale : 1;
+  const viewWorldW = viewSize.w / Math.max(0.01, scale);
+  const viewWorldH = viewSize.h / Math.max(0.01, scale);
+  // When the view is wider/taller than the map (zoomed out / fit),
+  // the map is centred, so the clamped offset goes negative.
+  const clampAxis = (offset: number, viewWorld: number, mapWorld: number) =>
+    viewWorld >= mapWorld
+      ? (mapWorld - viewWorld) / 2
+      : Math.max(0, Math.min(mapWorld - viewWorld, offset));
+  const clampedOffset = clampAxis(offsetX, viewWorldW, mapWorldW);
+  const clampedOffsetY = clampAxis(offsetY, viewWorldH, mapWorldH);
+  const maxOffset = Math.max(0, mapWorldW - viewWorldW);
+
+  const ZOOM_STEPS = [0.25, 0.5, 0.75, 1, 1.5, 2, 2.5, 3];
+  /** Change zoom keeping the world point at the canvas centre fixed. */
+  const changeZoom = (next: number | "fit") => {
+    const nextScale = next === "fit" ? fitScale : baseScale * next;
+    if (nextScale <= 0) return;
+    const centreX = clampedOffset + viewWorldW / 2;
+    const centreY = clampedOffsetY + viewWorldH / 2;
+    setZoom(next);
+    setOffsetX(centreX - viewSize.w / nextScale / 2);
+    setOffsetY(centreY - viewSize.h / nextScale / 2);
+  };
+  const zoomIn = () => {
+    const next = ZOOM_STEPS.find((s) => s > effectiveZoom + 0.01);
+    if (next !== undefined) changeZoom(next);
+  };
+  const zoomOut = () => {
+    const prev = [...ZOOM_STEPS].reverse().find((s) => s < effectiveZoom - 0.01);
+    if (prev !== undefined) changeZoom(prev);
+  };
 
   // Draw editor grid
   useEffect(() => {
@@ -623,7 +845,8 @@ export function Editor({ initial, onBack, onTestPlay }: EditorProps) {
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     const sky = ctx.createLinearGradient(0, 0, 0, viewSize.h);
-    if (theme === "bamboo") { sky.addColorStop(0, "#b8e0cc"); sky.addColorStop(1, "#eef0d0"); }
+    if (theme === "field") { sky.addColorStop(0, "#a9d0ec"); sky.addColorStop(1, "#f3e2b2"); }
+    else if (theme === "bamboo") { sky.addColorStop(0, "#b8e0cc"); sky.addColorStop(1, "#eef0d0"); }
     else if (theme === "castle") { sky.addColorStop(0, "#9db2d2"); sky.addColorStop(1, "#f2dcc0"); }
     else if (theme === "karakuri") { sky.addColorStop(0, "#cbb894"); sky.addColorStop(1, "#e8dcc0"); }
     else if (theme === "tenshu") { sky.addColorStop(0, "#d8c9a8"); sky.addColorStop(1, "#f2e6cc"); }
@@ -632,91 +855,193 @@ export function Editor({ initial, onBack, onTestPlay }: EditorProps) {
     ctx.fillRect(0, 0, viewSize.w, viewSize.h);
 
     const cellPx = TILE * scale;
-    const firstCol = Math.floor(clampedOffset / TILE);
-    const lastCol = Math.min(widthTiles - 1, Math.ceil((clampedOffset + viewWorldW) / TILE));
+    const toScreenX = (worldX: number) => (worldX - clampedOffset) * scale;
+    const toScreenY = (worldY: number) => (worldY - clampedOffsetY) * scale;
+    // Visible cell range, widened by 2 cells so decor / slope
+    // footprints reaching in from just off-screen still draw.
+    const firstCol = Math.max(0, Math.floor(clampedOffset / TILE) - 2);
+    const lastCol = Math.min(widthTiles - 1,
+      Math.ceil((clampedOffset + viewWorldW) / TILE) + 2);
+    const firstRow = Math.max(0, Math.floor(clampedOffsetY / TILE) - 2);
+    const lastRow = Math.min(GRID_ROWS - 1,
+      Math.ceil((clampedOffsetY + viewWorldH) / TILE) + 2);
+    // Map bounds (visible when zoomed out / fit overview).
+    ctx.strokeStyle = "rgba(38,48,63,0.55)";
+    ctx.lineWidth = 1.6;
+    ctx.strokeRect(toScreenX(0), toScreenY(0), mapWorldW * scale, mapWorldH * scale);
     // Cells, back to front: background, terrain, enemy. Non-active
     // layers are dimmed so the layer being edited stands out.
     for (const layer of ["background", "terrain", "enemy", "item"] as LayerId[]) {
       ctx.globalAlpha = layer === activeLayer ? 1 : 0.45;
-      for (let y = 0; y < GRID_ROWS; y++) {
+      for (let y = firstRow; y <= lastRow; y++) {
         for (let x = firstCol; x <= lastCol; x++) {
           const kind = cells[layer][cellKey(x, y)];
           if (!kind) continue;
-          // Grass only on the exposed top: nothing in the terrain layer
-          // directly above, and (for stone) an outdoor theme. The 草なし
-          // variants never show grass, even fully exposed.
+          // Surface strip only on the exposed top: nothing in the
+          // terrain layer directly above. Buried tiles show no strip,
+          // so stacked dirt / stonework joins without a seam line.
+          // (Grass is never drawn; those blocks were retired.)
           const above = cells.terrain[cellKey(x, y - 1)];
           const slopeInfo = SLOPE_CELLS[kind];
           const topExposed = slopeInfo
-            ? slopeInfo.material === "ground"
-              || theme === "town" || theme === "bamboo"
+            ? true
             : !above
-              && (kind === "ground"
-                || (kind === "stone" && (theme === "town" || theme === "bamboo")));
-          drawCell(ctx, kind, x * TILE * scale - clampedOffset * scale, y * cellPx, cellPx,
-            topExposed);
+              && (kind === "ground" || kind === "groundBare"
+                || kind === "stone" || kind === "stoneBare");
+          drawCell(ctx, kind, toScreenX(x * TILE), toScreenY(y * TILE), cellPx,
+            topExposed,
+            layer === "terrain" ? cells.spikeSettings?.[cellKey(x, y)] : undefined);
         }
       }
     }
     ctx.globalAlpha = 1;
-    // Grid lines
+    // Selected pop-up spike: gold outline on its anchor cell.
+    if (selectedSpike && cells.terrain[selectedSpike] &&
+        isSpikeTool(cells.terrain[selectedSpike]!)) {
+      const [sx = 0, sy = 0] = selectedSpike.split(",").map(Number);
+      ctx.strokeStyle = "#ffd75e";
+      ctx.lineWidth = 3;
+      ctx.strokeRect(
+        toScreenX(sx * TILE) + 1.5, toScreenY(sy * TILE) + 1.5,
+        cellPx - 3, cellPx - 3,
+      );
+    }
+    // Pre-existing slope overlaps (older saves): paint the conflict
+    // cells red so they read as a fixable error, not a scissor shape.
+    // New placements that would overlap are refused in applyTool.
+    for (const key of slopeConflictCells(cells.terrain)) {
+      const [cx = 0, cy = 0] = key.split(",").map(Number);
+      if (cx < firstCol || cx > lastCol || cy < firstRow || cy > lastRow) continue;
+      ctx.fillStyle = "rgba(192,57,43,0.38)";
+      ctx.fillRect(toScreenX(cx * TILE), toScreenY(cy * TILE), cellPx, cellPx);
+      ctx.strokeStyle = "rgba(192,57,43,0.95)";
+      ctx.lineWidth = 2;
+      ctx.setLineDash([5, 3]);
+      ctx.strokeRect(
+        toScreenX(cx * TILE) + 1, toScreenY(cy * TILE) + 1,
+        cellPx - 2, cellPx - 2,
+      );
+      ctx.setLineDash([]);
+    }
+    // Grid lines, clipped to the map rectangle
     ctx.strokeStyle = "rgba(38,48,63,0.22)";
     ctx.lineWidth = 1;
     ctx.beginPath();
-    for (let x = firstCol; x <= lastCol + 1; x++) {
-      const px = x * TILE * scale - clampedOffset * scale;
-      ctx.moveTo(px, 0); ctx.lineTo(px, viewSize.h);
+    for (let x = Math.max(0, firstCol); x <= Math.min(widthTiles, lastCol + 1); x++) {
+      const px = toScreenX(x * TILE);
+      ctx.moveTo(px, toScreenY(0)); ctx.lineTo(px, toScreenY(mapWorldH));
     }
     for (let y = 0; y <= GRID_ROWS; y++) {
-      ctx.moveTo(0, y * cellPx); ctx.lineTo(viewSize.w, y * cellPx);
+      const py = toScreenY(y * TILE);
+      ctx.moveTo(toScreenX(0), py); ctx.lineTo(toScreenX(mapWorldW), py);
     }
     ctx.stroke();
-    // Column numbers every 10
-    ctx.fillStyle = "rgba(38,48,63,0.75)";
-    ctx.font = "bold 11px sans-serif";
-    ctx.textAlign = "left";
-    for (let x = firstCol; x <= lastCol; x++) {
-      if (x % 10 !== 0) continue;
-      ctx.fillText(String(x), x * TILE * scale - clampedOffset * scale + 3, 13);
+    // Column numbers every 10 (only when cells are big enough to read)
+    if (cellPx >= 14) {
+      ctx.fillStyle = "rgba(38,48,63,0.75)";
+      ctx.font = "bold 11px sans-serif";
+      ctx.textAlign = "left";
+      for (let x = firstCol; x <= lastCol; x++) {
+        if (x % 10 !== 0) continue;
+        ctx.fillText(String(x), toScreenX(x * TILE) + 3, 13);
+      }
     }
     // Ground guide line (row 9 top = preset ground level)
     ctx.strokeStyle = "rgba(192,57,43,0.45)";
     ctx.setLineDash([6, 5]);
     ctx.beginPath();
-    ctx.moveTo(0, 9 * cellPx); ctx.lineTo(viewSize.w, 9 * cellPx);
+    ctx.moveTo(toScreenX(0), toScreenY(9 * TILE));
+    ctx.lineTo(toScreenX(mapWorldW), toScreenY(9 * TILE));
     ctx.stroke();
     ctx.setLineDash([]);
-  }, [cells, theme, viewSize, scale, clampedOffset, viewWorldW, widthTiles, activeLayer]);
+  }, [cells, theme, viewSize, scale, clampedOffset, clampedOffsetY,
+    viewWorldW, viewWorldH, widthTiles, mapWorldW, mapWorldH,
+    activeLayer, selectedSpike]);
 
   const applyTool = useCallback((cx: number, cy: number) => {
     if (cx < 0 || cx >= widthTiles || cy < 0 || cy >= GRID_ROWS) return;
     const key = cellKey(cx, cy);
     if (tool === "pan") return;
+    if (tool === "select") {
+      // Pick a placed pop-up spike to edit its length / period.
+      const kind = cells.terrain[key];
+      setSelectedSpike(kind && isSpikeTool(kind) ? key : null);
+      if (kind && isSpikeTool(kind)) setActiveLayer("terrain");
+      return;
+    }
+    // Slope overlap guard: a slope body occupies its whole footprint
+    // (gentle 2 wide / steep 2 tall), so placing a slope whose
+    // footprint crosses existing terrain or another slope -- or
+    // painting terrain into a slope's footprint -- would draw two
+    // bodies in one cell, which reads as scissoring triangles.
+    // Refuse with the reason instead of silently overlapping.
+    // Painting over a slope's anchor cell itself stays allowed
+    // (replacing it), as does re-placing a slope on its own anchor.
+    let eraseSlopeKey: string | null = null;
+    if (tool === "erase" && activeLayer === "terrain") {
+      // The eraser removes a slope from any footprint cell, not just
+      // its anchor (the non-anchor cells hold no terrain entry).
+      const covering = findSlopeCovering(cells.terrain, cx, cy);
+      if (covering && covering.key !== key) eraseSlopeKey = covering.key;
+    } else if (SLOPE_CELLS[tool as CellKind]) {
+      const conflict = slopePlacementConflict(
+        cells.terrain, tool as CellKind, cx, cy, widthTiles);
+      if (conflict === "outOfBounds") {
+        setMessage("坂がマップの外にはみ出すため置けません（緩坂は右へ1マス、急坂は下へ1マス使います）");
+        return;
+      }
+      if (conflict === "overlap") {
+        setMessage("坂の範囲（緩坂は横2マス・急坂は縦2マス）が他の地形・坂と重なるため置けません。1マスずらすか、先に重なる地形・坂を消してください");
+        return;
+      }
+    } else if (tool !== "erase" && layerOfKind(tool) === "terrain") {
+      const covering = findSlopeCovering(cells.terrain, cx, cy);
+      if (covering && covering.key !== key) {
+        setMessage("そこは坂の範囲内です。地形を置くと坂と重なってしまうため置けません（坂を消すときは消しゴムで坂をタップしてください）");
+        return;
+      }
+    }
+    if (isSpikeTool(tool)) setSelectedSpike(key);
     setCells((prev) => {
+      const spikeSettings = { ...(prev.spikeSettings ?? {}) };
       if (tool === "erase") {
         // Eraser only clears the active layer, leaving the other
         // layers stacked on the same square untouched.
-        if (!prev[activeLayer][key]) return prev;
+        const targetKey = eraseSlopeKey ?? key;
+        if (!prev[activeLayer][targetKey]) return prev;
         const layer = { ...prev[activeLayer] };
-        delete layer[key];
-        return { ...prev, [activeLayer]: layer };
+        delete layer[targetKey];
+        if (activeLayer === "terrain") delete spikeSettings[targetKey];
+        return { ...prev, [activeLayer]: layer, spikeSettings };
       }
       const layerId = layerOfKind(tool);
-      if (prev[layerId][key] === tool) return prev;
+      const existing = prev[layerId][key];
+      if (existing === tool && !isSpikeTool(tool)) return prev;
       const layer = { ...prev[layerId] };
       if (tool === "start" || tool === "goal") {
         for (const [k, v] of Object.entries(layer)) if (v === tool) delete layer[k];
       }
       layer[key] = tool;
-      return { ...prev, [layerId]: layer };
+      if (layerId === "terrain") {
+        if (isSpikeTool(tool)) {
+          // A fresh spike takes the panel's pending settings; turning
+          // an existing spike to another direction keeps its own.
+          if (!(existing && isSpikeTool(existing)))
+            spikeSettings[key] = { ...pendingSpike };
+        } else {
+          delete spikeSettings[key];
+        }
+      }
+      return { ...prev, [layerId]: layer, spikeSettings };
     });
+    setMessage("");
     setDirty(true);
-  }, [tool, widthTiles, activeLayer]);
+  }, [tool, widthTiles, activeLayer, cells, pendingSpike]);
 
   const pointerCell = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const worldX = (e.clientX - rect.left) / scale + clampedOffset;
-    const worldY = (e.clientY - rect.top) / scale;
+    const worldY = (e.clientY - rect.top) / scale + clampedOffsetY;
     return { cx: Math.floor(worldX / TILE), cy: Math.floor(worldY / TILE) };
   };
 
@@ -724,7 +1049,10 @@ export function Editor({ initial, onBack, onTestPlay }: EditorProps) {
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
     if (tool === "pan") {
-      panning.current = { startClientX: e.clientX, startOffset: clampedOffset };
+      panning.current = {
+        startClientX: e.clientX, startClientY: e.clientY,
+        startOffsetX: clampedOffset, startOffsetY: clampedOffsetY,
+      };
       return;
     }
     painting.current = true;
@@ -734,15 +1062,20 @@ export function Editor({ initial, onBack, onTestPlay }: EditorProps) {
   };
   const onPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (panning.current) {
+      // Drag pans both axes (vertical matters when zoomed in);
+      // clamping happens where the offsets are read.
       const dx = (e.clientX - panning.current.startClientX) / scale;
-      setOffsetX(Math.max(0, Math.min(maxOffset, panning.current.startOffset - dx)));
+      const dy = (e.clientY - panning.current.startClientY) / scale;
+      setOffsetX(panning.current.startOffsetX - dx);
+      setOffsetY(panning.current.startOffsetY - dy);
       return;
     }
     if (!painting.current) return;
     // Start/goal are single placements; terrain paints by dragging.
     // Slopes are single placements too: dragging would stamp
     // overlapping footprints (gentle 2 wide / steep 2 tall).
-    if (tool === "start" || tool === "goal" || SLOPE_CELLS[tool as CellKind]) return;
+    if (tool === "start" || tool === "goal" || tool === "select" ||
+        SLOPE_CELLS[tool as CellKind]) return;
     const { cx, cy } = pointerCell(e);
     const key = cellKey(cx, cy);
     if (key === lastCell.current) return;
@@ -755,8 +1088,14 @@ export function Editor({ initial, onBack, onTestPlay }: EditorProps) {
   };
 
   const changeWidth = (delta: number) => {
-    const next = Math.max(36, Math.min(140, widthTiles + delta));
-    if (next === widthTiles) return;
+    const next = Math.max(MIN_MAP_WIDTH_TILES,
+      Math.min(MAX_MAP_WIDTH_TILES, widthTiles + delta));
+    if (next === widthTiles) {
+      setMessage(delta > 0
+        ? `マップ幅は最大${MAX_MAP_WIDTH_TILES}マスです`
+        : `マップ幅は最小${MIN_MAP_WIDTH_TILES}マスです`);
+      return;
+    }
     setWidthTiles(next);
     setCells((prev) => {
       const out = emptyLayers();
@@ -765,10 +1104,39 @@ export function Editor({ initial, onBack, onTestPlay }: EditorProps) {
           const x = Number(k.split(",")[0]);
           if (x < next) out[layerId][k] = v;
         }
+      for (const [k, v] of Object.entries(prev.spikeSettings ?? {})) {
+        const x = Number(k.split(",")[0]);
+        if (x < next) out.spikeSettings![k] = v;
+      }
       return out;
     });
+    if (selectedSpike && Number(selectedSpike.split(",")[0]) >= next)
+      setSelectedSpike(null);
     setDirty(true);
     setMessage(`マップ幅を${next}マスにしました`);
+  };
+
+  // Spike settings panel values: the selected placed spike if any,
+  // otherwise the pending settings for the next placement.
+  const selectedSpikeKind = selectedSpike ? cells.terrain[selectedSpike] : undefined;
+  const editingSpike = selectedSpike && selectedSpikeKind && isSpikeTool(selectedSpikeKind)
+    ? selectedSpike : null;
+  const spikePanel: SpikeSetting = editingSpike
+    ? normalizeSpikeSetting(cells.spikeSettings?.[editingSpike])
+    : pendingSpike;
+  const showSpikePanel = activeLayer === "terrain" &&
+    (isSpikeTool(tool) || tool === "select" || editingSpike !== null);
+  const updateSpikePanel = (patch: Partial<SpikeSetting>) => {
+    const next = normalizeSpikeSetting({ ...spikePanel, ...patch });
+    if (editingSpike) {
+      setCells((prev) => ({
+        ...prev,
+        spikeSettings: { ...(prev.spikeSettings ?? {}), [editingSpike]: next },
+      }));
+      setDirty(true);
+    } else {
+      setPendingSpike(next);
+    }
   };
 
   const testPlay = () => {
@@ -787,7 +1155,7 @@ export function Editor({ initial, onBack, onTestPlay }: EditorProps) {
           className="rounded-lg bg-white/10 px-3 py-2 text-sm font-bold ring-1 ring-white/25 active:scale-95">
           ← 戻る
         </button>
-        <h2 className="font-serif text-lg font-bold">マップエディタ</h2>
+        <h2 className="font-serif text-lg font-bold">{title ?? "マップエディタ"}</h2>
         <input
           value={name} maxLength={40} aria-label="ステージ名"
           onChange={(e) => { setName(e.target.value); setDirty(true); }}
@@ -799,6 +1167,7 @@ export function Editor({ initial, onBack, onTestPlay }: EditorProps) {
           <select value={theme} aria-label="背景テーマ"
             onChange={(e) => { setTheme(e.target.value as Theme); setDirty(true); }}
             className="rounded-lg bg-white/10 px-2 py-2 text-sm font-bold text-white ring-1 ring-white/25">
+            <option value="field" className="text-black">野戦</option>
             <option value="town" className="text-black">城下</option>
             <option value="bamboo" className="text-black">竹林</option>
             <option value="castle" className="text-black">城郭</option>
@@ -809,13 +1178,19 @@ export function Editor({ initial, onBack, onTestPlay }: EditorProps) {
         <button type="button" onClick={() => saveMutation.mutate()}
           disabled={saveMutation.isPending}
           className="rounded-lg bg-[#2e6b46] px-4 py-2 text-sm font-bold text-white shadow active:scale-95 disabled:opacity-50">
-          {saveMutation.isPending ? "保存中…" : savedId !== undefined ? "上書き保存" : "保存する"}
+          {saveMutation.isPending ? "保存中…" : saveLabel ?? (savedId !== undefined ? "上書き保存" : "保存する")}
         </button>
         <button type="button" onClick={testPlay}
           className="rounded-lg bg-[#c0392b] px-4 py-2 text-sm font-bold text-white shadow active:scale-95">
           ▶ テストプレイ
         </button>
       </div>
+
+      {banner && (
+        <p className="mx-3 mb-2 shrink-0 rounded-lg bg-[#4a3808]/80 px-3 py-2 text-[11px] leading-relaxed text-[#ffd75e] ring-1 ring-[#ffd75e]/40">
+          {banner}
+        </p>
+      )}
 
       {/* Layer tabs: one item per layer per square, so background,
           terrain and enemies can share a square. Picking a palette
@@ -832,7 +1207,7 @@ export function Editor({ initial, onBack, onTestPlay }: EditorProps) {
           <button
             key={layerId} type="button" aria-pressed={activeLayer === layerId}
             aria-label={`${label}レイヤーを編集`}
-            onClick={() => setActiveLayer(layerId)}
+            onClick={() => switchLayer(layerId)}
             className={`rounded-full px-3.5 py-1.5 text-xs font-bold ring-1 transition active:scale-95 ${
               activeLayer === layerId
                 ? "bg-[#c0392b] text-white ring-white"
@@ -843,14 +1218,14 @@ export function Editor({ initial, onBack, onTestPlay }: EditorProps) {
           </button>
         ))}
         <span className="text-[11px] text-white/50">
-          同じマスに背景・地形・敵・アイテムを重ねて置けます。消しゴムは選択中レイヤーだけ消します
+          パレットには選択中レイヤーの項目だけ表示されます。同じマスに背景・地形・敵・アイテムを重ねて置け、消しゴムは選択中レイヤーだけ消します
         </span>
       </div>
 
       {/* Palette */}
       <div className="shrink-0 overflow-x-auto px-3 pb-2" aria-label="配置パレット">
         <div className="flex min-w-max items-stretch gap-3">
-          {PALETTE.map((group) => (
+          {visiblePalette.map((group) => (
             <div key={group.group} className="flex items-center gap-1.5">
               <span className="text-[11px] font-bold text-white/50">{group.group}</span>
               {group.items.map((item) => (
@@ -859,8 +1234,11 @@ export function Editor({ initial, onBack, onTestPlay }: EditorProps) {
                   aria-label={`${item.label}を配置`}
                   onClick={() => {
                     setTool(item.kind);
-                    if (item.kind !== "erase" && item.kind !== "pan")
-                      setActiveLayer(layerOfKind(item.kind));
+                    const layer = toolLayer(item.kind);
+                    if (layer !== null) {
+                      layerToolsRef.current[layer] = item.kind;
+                      setActiveLayer(layer);
+                    }
                   }}
                   className={`flex w-14 flex-col items-center gap-0.5 rounded-xl px-1 py-1.5 ring-2 transition active:scale-95 ${
                     tool === item.kind
@@ -882,6 +1260,51 @@ export function Editor({ initial, onBack, onTestPlay }: EditorProps) {
         </div>
       </div>
 
+      {/* Pop-up spike settings: length + period for the selected
+          placed spike, or for the next spike to place. */}
+      {showSpikePanel && (
+        <div className="mx-3 mb-2 flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1.5 rounded-xl bg-[#1a2440] px-3 py-2 ring-1 ring-[#ffd75e]/40"
+          aria-label="出現棘の設定">
+          <span className="text-xs font-bold text-[#ffd75e]">
+            {editingSpike
+              ? `出現棘（${editingSpike}）の設定`
+              : "次に置く出現棘の設定"}
+          </span>
+          <label className="flex items-center gap-2 text-xs text-white/80">
+            長さ {spikePanel.lengthTiles}マス
+            <input
+              type="range" aria-label="出現棘の長さ（マス）"
+              min={POP_SPIKE_MIN_LENGTH_TILES} max={POP_SPIKE_MAX_LENGTH_TILES} step={0.5}
+              value={spikePanel.lengthTiles}
+              className="w-28 accent-[#ffd75e]"
+              onChange={(e) => updateSpikePanel({ lengthTiles: Number(e.target.value) })}
+            />
+          </label>
+          <label className="flex items-center gap-2 text-xs text-white/80">
+            周期 {spikePanel.periodSec.toFixed(1)}秒
+            <input
+              type="range" aria-label="出現棘の周期（秒）"
+              min={POP_SPIKE_MIN_PERIOD_SEC} max={POP_SPIKE_MAX_PERIOD_SEC} step={0.2}
+              value={spikePanel.periodSec}
+              className="w-28 accent-[#ffd75e]"
+              onChange={(e) => updateSpikePanel({ periodSec: Number(e.target.value) })}
+            />
+          </label>
+          <button type="button"
+            aria-label="出現棘の設定を既定（長さ3マス・周期2.4秒）に戻す"
+            onClick={() => updateSpikePanel({
+              lengthTiles: POP_SPIKE_DEFAULT_LENGTH_TILES,
+              periodSec: POP_SPIKE_DEFAULT_PERIOD_SEC,
+            })}
+            className="rounded-md bg-white/10 px-2.5 py-1.5 text-xs font-bold ring-1 ring-white/25 active:scale-95">
+            既定に戻す
+          </button>
+          <span className="text-[11px] text-white/55">
+            配置済みの棘は「棘を選択」でタップして個別に変えられます
+          </span>
+        </div>
+      )}
+
       {/* Canvas */}
       <div ref={wrapRef} className="relative mx-3 min-h-44 flex-1 overflow-hidden rounded-xl ring-1 ring-white/25">
         <canvas
@@ -895,7 +1318,11 @@ export function Editor({ initial, onBack, onTestPlay }: EditorProps) {
           onPointerCancel={endPointer}
           onContextMenu={(e) => e.preventDefault()}
           onWheel={(e) => {
-            setOffsetX(Math.max(0, Math.min(maxOffset, clampedOffset + e.deltaY * 1.6)));
+            // Wheel scrolls horizontally; Shift+wheel vertically
+            // (for the zoomed-in view). Zoom itself is button-driven
+            // so it also works by touch.
+            if (e.shiftKey) setOffsetY(clampedOffsetY + e.deltaY * 1.6);
+            else setOffsetX(clampedOffset + e.deltaY * 1.6);
           }}
         />
       </div>
@@ -907,11 +1334,36 @@ export function Editor({ initial, onBack, onTestPlay }: EditorProps) {
             横スクロール
             <input
               type="range" min={0} max={Math.max(0, Math.round(maxOffset))}
-              value={Math.round(clampedOffset)} aria-label="編集位置の横スクロール"
+              value={Math.max(0, Math.round(clampedOffset))} aria-label="編集位置の横スクロール"
               className="min-w-0 flex-1 accent-[#c0392b]"
               onChange={(e) => setOffsetX(Number(e.target.value))}
             />
           </label>
+          {/* Display zoom: shrink to overview / magnify for precise
+              placement. Buttons (touch-friendly) rather than pinch,
+              so the magnification is always explicit. */}
+          <div className="flex items-center gap-1.5 text-xs text-white/70" role="group" aria-label="マップ表示の拡大・縮小">
+            表示
+            <button type="button" aria-label="マップ表示を縮小する" onClick={zoomOut}
+              disabled={effectiveZoom <= ZOOM_STEPS[0]! + 0.01}
+              className="flex h-9 min-w-9 items-center justify-center rounded-md bg-white/10 px-2 text-base font-bold ring-1 ring-white/25 active:scale-95 disabled:opacity-40">−</button>
+            <button type="button" aria-label="マップ表示を等倍（100%）に戻す"
+              onClick={() => changeZoom(1)}
+              className={`flex h-9 min-w-14 items-center justify-center rounded-md px-2 font-bold ring-1 active:scale-95 ${
+                zoom === 1 ? "bg-[#c0392b] text-white ring-white" : "bg-white/10 ring-white/25"
+              }`}>
+              {zoom === "fit" ? "全体" : `${Math.round(effectiveZoom * 100)}%`}
+            </button>
+            <button type="button" aria-label="マップ表示を拡大する" onClick={zoomIn}
+              disabled={effectiveZoom >= ZOOM_STEPS[ZOOM_STEPS.length - 1]! - 0.01}
+              className="flex h-9 min-w-9 items-center justify-center rounded-md bg-white/10 px-2 text-base font-bold ring-1 ring-white/25 active:scale-95 disabled:opacity-40">＋</button>
+            <button type="button" aria-label="マップ全体を表示する"
+              aria-pressed={zoom === "fit"}
+              onClick={() => changeZoom("fit")}
+              className={`flex h-9 items-center justify-center rounded-md px-2.5 font-bold ring-1 active:scale-95 ${
+                zoom === "fit" ? "bg-[#c0392b] text-white ring-white" : "bg-white/10 ring-white/25"
+              }`}>全体</button>
+          </div>
           <div className="flex items-center gap-1.5 text-xs text-white/70">
             幅 {widthTiles}マス
             <button type="button" aria-label="マップ幅を狭くする" onClick={() => changeWidth(-4)}
@@ -923,7 +1375,7 @@ export function Editor({ initial, onBack, onTestPlay }: EditorProps) {
           {confirmClear ? (
             <span className="flex items-center gap-1.5 text-xs">
               全て消しますか?
-              <button type="button" onClick={() => { setCells(emptyLayers()); setDirty(true); setConfirmClear(false); }}
+              <button type="button" onClick={() => { setCells(emptyLayers()); setSelectedSpike(null); setDirty(true); setConfirmClear(false); }}
                 className="rounded-md bg-[#c0392b] px-2.5 py-1.5 font-bold text-white active:scale-95">消す</button>
               <button type="button" onClick={() => setConfirmClear(false)}
                 className="rounded-md bg-white/10 px-2.5 py-1.5 font-bold ring-1 ring-white/25 active:scale-95">やめる</button>
@@ -945,15 +1397,16 @@ export function Editor({ initial, onBack, onTestPlay }: EditorProps) {
             <span className="text-white/60">
               配置OK。タップ/ドラッグで配置、「スクロール」道具や下のスライダーで横移動できます。
               だんご（HP+1）・おにぎり（HP+2）・小判（武器強化）はアイテムレイヤーに置けます。木箱は全武器で壊せて（壊したら復活せず、ステージ再開始で元に戻ります）、壊すとアイテムが出ることがあります。必須の足場を木箱だけにすると壊したときに詰むので、代替ルートも用意してください。敵も倒すと一定確率で落とします。
-              罠木箱は攻撃が当たると約0.9秒後に爆発し、近くの罠木箱に誘爆します。落下とげは置いたマスに吊られ、自機が真下に来ると震えて落ちます。刺さった後は鎖で引き上げられ、繰り返し落ちます（引き上げ中は当たってもダメージなし）。出現棘は向き（上=地面から、下=天井から、左/右=壁から）を選んで置け、2.4秒周期で飛び出します。
-              ゴールは黄色く光る門で、入るとクリアです。
-              「無草土」「無草石垣」は露出面でも草が出ません（通常の草地・石垣は露出面のみ草）。
+              罠木箱は攻撃が当たると約0.9秒後に爆発し、近くの罠木箱に誘爆します。落下とげは置いたマスに吊られ、自機が真下に来ると震えて落ちます。刺さった後は鎖で引き上げられ、繰り返し落ちます（引き上げ中は当たってもダメージなし）。出現棘は向き（上=地面から、下=天井から、左/右=壁から）を選んで置け、既定で長さ3マス・2.4秒周期で飛び出します。配置した棘は「棘を選択」道具でタップすると、長さ（1〜4マス）と周期（1.2〜4.8秒）を1つずつ変えられます（置く前にパネルで変えると次に置く棘に適用されます）。
+              ゴールは野戦・竹林テーマでは地面が黄色く光る場所、それ以外では黄色く光る門になり、入るとクリアです。
+              土・石垣を上下左右に並べると継ぎ目なくつながります（露出している上面だけ明るい表土・天端が出ます）。
               水や穴に落ちると自機も敵も倒れます。敵は自分から水・穴・崖に落ちず、ノックバックで落とせます。逆茂木はダメージのみです。
               白壁は背景で通り抜け可能。瓦屋根の真下に並べると建物になります。
               瓦屋根は下からジャンプですり抜け、上から着地できます。
-              落ちる床は乗ると震えて落下し、しばらくで復活。動く床・横は右へ4マス、動く床・縦は上へ3マス往復します。
+              落ちる床は乗ると震えて落下し、一度落ちたら復活しません（ステージ再開始・リトライで元に戻ります）。必須の足場を落ちる床だけにすると落ちたときに詰むので、代替ルートも用意してください。動く床・横は右へ4マス、動く床・縦は上へ3マス往復します。
               凧忍者は配置したマスの高さを飛び、炎を落とします。
-              坂は緩坂（約26.6°・横2マスで1マス上がる）・45坂（45°・1マス）・急坂（約63.4°・縦2マスで2マス上がる）の3勾配×左右×土/石垣。置いたマスが坂の左上（高い側の段）で、緩坂は右へ1マス、急坂は下へ1マスはみ出します。坂の下端の高さに平地、上端の高さに平地や足場をつなげてください（つながっていない端は段差・落下になり、警告が出ます）。坂を2つ並べるとそのまま登り続けられます。急坂も登れますが遅く、止まると滑り落ちます（緩坂と45坂は止まれます）。敵も坂を登り下りします。土の坂は常に草、石垣の坂は城郭・屋敷・天守閣テーマでは草なしです。
+              坂は緩坂（約26.6°・横2マスで1マス上がる）・45坂（45°・1マス）・急坂（約63.4°・縦2マスで2マス上がる）の3勾配×左右×土/石垣。置いたマスが坂の左上（高い側の段）で、緩坂は右へ1マス、急坂は下へ1マス分の範囲を使います。その範囲に他の地形や別の坂が重なる配置はできません（理由が表示されます。山型にしたいときは上り坂の隣のマスに下り坂を置いてください）。以前の保存で重なっている坂は赤いマスで表示され、消しゴムで坂のどこをタップしても消せます。坂の下端の高さに平地、上端の高さに平地や足場をつなげてください（つながっていない端は段差・落下になり、警告が出ます）。坂を2つ並べるとそのまま登り続けられます。急坂も登れますが遅く、止まると滑り落ちます（緩坂と45坂は止まれます）。敵も坂を登り下りします。坂の表面も土・石垣そのままです。足場（木の板）の下はX字の筋交いで1マス下まで伸びるので、縦に並べると櫓のように見えます（筋交いに当たり判定はありません）。
+              表示の「−／＋」でマップを25%〜300%に拡大・縮小でき、「全体」でマップ全体を見渡せます（倍率の数字を押すと等倍に戻ります）。拡大中は「スクロール」道具のドラッグで上下左右に動かせます。マップ幅は36〜200マスまで変えられます。
               {dirty ? "（未保存の変更があります）" : ""}
             </span>
           )}

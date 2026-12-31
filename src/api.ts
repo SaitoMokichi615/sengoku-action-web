@@ -12,7 +12,8 @@
 // (private browsing, quota), state is kept in memory for the session.
 
 import {
-  emptyLayers, layerOfKind,
+  MAX_MAP_WIDTH_TILES, MIN_MAP_WIDTH_TILES,
+  bareCellKind, emptyLayers, layerOfKind, normalizeSpikeSetting,
   type CellKind, type LayerCells, type LayerId, type Theme,
 } from "./stages";
 
@@ -95,17 +96,18 @@ const CELL_KINDS: readonly string[] = [
   "ground", "groundBare", "stone", "stoneBare", "roof", "wall", "crate",
   "trapCrate", "barrel", "platform", "bridge",
   "spikes", "water", "fence", "bamboo", "pine", "sakura", "torch", "flag",
-  "ashigaru", "spear", "bow", "gun", "ninja", "kite", "start", "goal",
+  "ashigaru", "spear", "bow", "gun", "ninja", "kite",
+  "katanaElite", "spearElite", "bowElite", "start", "goal",
   "dango", "onigiri", "koban",
   "andon", "kakejiku", "yoroi", "gear", "falling", "movingH", "movingV",
-  "nobori", "bonfire", "lantern", "chest", "yagura", "shokudai",
+  "nobori", "bonfire", "lantern", "chest", "yagura", "shokudai", "jinmaku",
   "katanakake", "byobu", "bundai", "bonsai", "chaki", "hibachi", "fusuma",
   "dropSpike", "spikeUp", "spikeDown", "spikeLeft", "spikeRight",
   "slopeGroundGentleR", "slopeGroundGentleL", "slopeGround45R", "slopeGround45L",
   "slopeGroundSteepR", "slopeGroundSteepL", "slopeStoneGentleR", "slopeStoneGentleL",
   "slopeStone45R", "slopeStone45L", "slopeStoneSteepR", "slopeStoneSteepL",
 ];
-const THEMES: readonly string[] = ["town", "bamboo", "castle", "karakuri", "tenshu"];
+const THEMES: readonly string[] = ["field", "town", "bamboo", "castle", "karakuri", "tenshu"];
 const CELL_KEY_RE = /^\d{1,3},\d{1,2}$/;
 const LAYERS: LayerId[] = ["background", "terrain", "enemy", "item"];
 const MAX_CELLS = 9000;
@@ -164,7 +166,7 @@ function sanitizeRecord(raw: unknown): StageRecord {
  * older versions of this standalone edition keep loading. Unknown kinds
  * and malformed keys are dropped.
  */
-function sanitizeCells(raw: unknown): LayerCells {
+export function sanitizeCells(raw: unknown): LayerCells {
   const out = emptyLayers();
   if (typeof raw !== "object" || raw === null) return out;
   const obj = raw as Record<string, unknown>;
@@ -173,7 +175,8 @@ function sanitizeCells(raw: unknown): LayerCells {
     if (count >= MAX_CELLS) return;
     if (CELL_KEY_RE.test(key) && typeof kind === "string"
       && CELL_KINDS.includes(kind)) {
-      out[layer][key] = kind as CellKind;
+      // Retired grass kinds convert one-way to the bare kinds.
+      out[layer][key] = bareCellKind(kind as CellKind);
       count += 1;
     }
   };
@@ -195,12 +198,27 @@ function sanitizeCells(raw: unknown): LayerCells {
       put(layer, key, kind);
     }
   }
+  // Per-cell pop-up spike settings ride inside the cells object;
+  // absent (older saves) means defaults on the game side.
+  const settings = obj.spikeSettings;
+  if (settings && typeof settings === "object") {
+    for (const [key, value] of Object.entries(settings as Record<string, unknown>)) {
+      if (CELL_KEY_RE.test(key) && count < MAX_CELLS) {
+        out.spikeSettings![key] = normalizeSpikeSetting(value);
+        count += 1;
+      }
+    }
+  }
   return out;
 }
 
-function cellCount(cells: LayerCells): number {
-  return LAYERS.reduce((n, layer) => n + Object.keys(cells[layer]).length, 0);
+export function cellCount(cells: LayerCells): number {
+  return LAYERS.reduce((n, layer) => n + Object.keys(cells[layer]).length, 0)
+    + Object.keys(cells.spikeSettings ?? {}).length;
 }
+
+export const MAX_CELL_COUNT = MAX_CELLS;
+export const KNOWN_THEMES = THEMES;
 
 function sanitizeCustomStage(raw: unknown): CustomStageRow | null {
   if (typeof raw !== "object" || raw === null) return null;
@@ -215,7 +233,7 @@ function sanitizeCustomStage(raw: unknown): CustomStageRow | null {
     theme: (typeof r.theme === "string" && THEMES.includes(r.theme)
       ? r.theme
       : "town") as Theme,
-    widthTiles: Math.min(140, Math.max(36, nonNegInt(r.widthTiles, 72))),
+    widthTiles: Math.min(MAX_MAP_WIDTH_TILES, Math.max(MIN_MAP_WIDTH_TILES, nonNegInt(r.widthTiles, 72))),
     cells: sanitizeCells(r.cells),
     bestTimeMs: rec.bestTimeMs,
     bestKills: rec.bestKills,
@@ -363,7 +381,8 @@ function checkCustomInput(input: CustomInput): CustomInput {
   if (name.length > 40) throw new Error("ステージ名は40文字以内にしてください");
   if (!THEMES.includes(input.theme)) throw new Error("背景テーマが不正です");
   if (!Number.isInteger(input.widthTiles)
-    || input.widthTiles < 36 || input.widthTiles > 140) {
+    || input.widthTiles < MIN_MAP_WIDTH_TILES
+    || input.widthTiles > MAX_MAP_WIDTH_TILES) {
     throw new Error("マップ幅が不正です");
   }
   if (cellCount(input.cells) > MAX_CELLS) {

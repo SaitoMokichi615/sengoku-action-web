@@ -156,8 +156,11 @@ export class Sfx {
     const filter = this.ctx.createBiquadFilter();
     filter.type = "bandpass";
     filter.Q.value = 1.2;
-    filter.frequency.setValueAtTime(900 + stage * 500, t0);
-    filter.frequency.exponentialRampToValueAtTime(3200 + stage * 700, t0 + 0.12);
+    // Pitch climbs with the combo stage, capped so the later
+    // stages of a levelled-up form do not turn shrill.
+    const s = Math.min(stage, 5);
+    filter.frequency.setValueAtTime(900 + s * 500, t0);
+    filter.frequency.exponentialRampToValueAtTime(3200 + s * 700, t0 + 0.12);
     const g = this.ctx.createGain();
     g.gain.setValueAtTime(0.5, t0);
     g.gain.exponentialRampToValueAtTime(0.001, t0 + 0.18);
@@ -227,7 +230,32 @@ export class Sfx {
   spearThrust() {
     this.noiseBurst(0.16, "bandpass", 520, 1500, 0.4, 0, 1.4);
   }
-  // Cutting a projectile out of the air: bright metallic ping.
+  // Spear rush （突進）: three spinning whooshes over the dash, one
+  // per turn of the spear, under a rushing wind.
+  spearRush() {
+    this.noiseBurst(0.42, "bandpass", 420, 1900, 0.34, 0, 1.2);
+    for (let i = 0; i < 3; i++)
+      this.noiseBurst(0.13, "bandpass", 700, 2600, 0.42, i * 0.133, 1.6);
+  }
+  // Katana thrust （突き）: sharper, faster stab whoosh.
+  katanaThrust() {
+    this.noiseBurst(0.14, "bandpass", 1100, 3400, 0.42, 0, 1.8);
+    this.tone(1500, 2300, 0.09, "sine", 0.06, 0.02);
+  }
+  // 居合 dash slash: a rushing whoosh under a bright draw-cut ring.
+  iai() {
+    this.noiseBurst(0.26, "bandpass", 500, 3000, 0.5, 0, 1.3);
+    this.tone(2100, 3200, 0.14, "sine", 0.1, 0.03);
+    this.noiseBurst(0.1, "highpass", 3200, 6200, 0.16, 0.02);
+  }
+  // 切りおろし landing + sword wave: ground thump under a bright
+  // rushing whoosh that travels with the wave.
+  swordWave() {
+    this.tone(140, 46, 0.28, "sine", 0.7);
+    this.noiseBurst(0.42, "bandpass", 900, 2600, 0.4, 0.02, 1.6);
+    this.noiseBurst(0.2, "lowpass", 1800, 240, 0.5);
+  }
+  // Batting a projectile back （はじき返し）: bright metallic ping.
   deflect() {
     this.tone(2400, 3100, 0.16, "square", 0.14);
     this.tone(3600, 4200, 0.1, "sine", 0.1, 0.02);

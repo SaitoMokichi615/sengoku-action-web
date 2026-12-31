@@ -68,8 +68,15 @@
 
 /* ---------------------------------------------------------------------------
    Game letterbox layout.
-   Portrait / desktop: black band on top (HUD), then the 16:9 stage with
-   the weapon bar and touch buttons directly beneath it — the three form
+   Portrait / desktop: black band on top (HUD), then the 16:9 stage
+   with the touch buttons beneath it (D-pad left, Z right with X at
+   its upper-left) and the small round C / V buttons in a band below
+   them. The weapon selector never sits over the stage (the boss HP
+   bar is drawn at the canvas top): on portrait phones it is a row
+   directly under the stage, above the controller, with C's left
+   edge aligned with the D-pad's right edge; on wide screens
+   (>=640px) it moves into the C / V band, left of C, with C / V
+   shifted right to make room. Stage + controls form
    one block centred in the leftover height, so the black band below the
    buttons is as tall as the band above the stage and the buttons stay
    well clear of the phone's bottom system bar (back / home / Muse tab
@@ -118,7 +125,8 @@
 .game-stage-wrap {
   position: relative;
   /* Grows by the same share as .game-bottom-spacer, and the frame sits
-     at the bottom of this band, flush above the weapon bar. */
+     at the bottom of this band, flush above the weapon row (portrait
+     phones) or the controls (wide screens). */
   flex: 1 1 auto;
   display: flex;
   align-items: flex-end;
@@ -128,51 +136,308 @@
 .game-frame {
   position: relative;
   aspect-ratio: 16 / 9;
-  /* Reserve the HUD band (~52px) + weapon bar (~74px) + control band
-     (~96px) + ~114px of black split evenly above the stage and below
-     the buttons, so even on height-constrained screens the buttons end
-     ~65px above the bottom edge. Portrait phones are width-constrained
-     instead: the stage takes the full width and the much larger
-     leftover height splits the same way, putting the buttons well over
-     100px above the bottom edge (more on taller phones). */
-  width: min(100%, 72rem, calc((100dvh - 336px) * 16 / 9));
+  /* Wide screens: reserve the HUD band (~52px) + control band
+     (~190px: the 180px D-pad plus padding) + C / V band (~96px,
+     weapon selector inside it, left of C) + ~92px of black split
+     evenly above the stage and below the buttons, so even on
+     height-constrained screens the buttons end ~46px above the
+     bottom edge (plus the bottom spacer's safe-area minimum). */
+  width: min(100%, 72rem, calc((100dvh - 430px) * 16 / 9));
   max-height: 100%;
 }
-@media (max-width: 820px) {
+@media (max-width: 639px) {
   .game-frame {
-    /* Narrow screens are the touch ones: reserve more height so that
-       even a short viewport keeps the buttons ~95px above the bottom
-       edge, clear of the system bar. Full-width portrait phones never
-       reach this limit. */
-    width: min(100%, calc((100dvh - 398px) * 16 / 9));
+    /* Portrait phones carry the weapon selector row (~52px)
+       under the stage plus one weapon square (44px) of clearance
+       above it, so reserve both heights too, plus extra
+       clearance so even a short viewport keeps the C / V buttons
+       well above the bottom system bar. Tall portrait phones are
+       width-constrained instead: the stage takes the full width
+       and the much larger leftover height splits the same way,
+       putting the buttons well over 100px above the bottom edge
+       (more on taller phones). */
+    width: min(100%, calc((100dvh - 580px) * 16 / 9));
   }
 }
-/* Weapon radio bar between the stage and the controller buttons; it
-   moves up together with them, directly under the stage. */
-.weapon-bar {
+/* Weapon selector row directly under the stage, above the
+   controller: the portrait-phone home. Wide screens (>=640px) and
+   short landscape hide this row and show the copy inside the C / V
+   band instead (.cv-weapon below), left of the C button, so the
+   selector never sits over the boss HP bar at the canvas top. */
+.weapon-under-bar {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 0.75rem;
-  padding: 0.625rem 1rem 0.375rem;
+  padding: 0.375rem 1rem 0.125rem;
   background: #000;
 }
-.weapon-bar button {
+.weapon-under-bar button {
+  touch-action: none;
+}
+@media (max-width: 639px) and (orientation: portrait) {
+  /* Portrait phones only: drop the weapon row one weapon square
+     (the 44px compact icon) below the stage. The row stays in
+     flow above the controller, so it cannot overlap the D-pad,
+     Z / X or C / V buttons; wide screens and short landscape
+     hide this row entirely and keep their C / V-band copy. */
+  .weapon-under-bar {
+    margin-top: 2.75rem;
+  }
+}
+/* The C / V band copy of the weapon selector: hidden on portrait
+   phones (the under-stage row shows there), shown on wide screens
+   and in short landscape. Icons shrink to 44px with 8px gaps
+   (200px total) so the row + C + V fit the band without reaching
+   the D-pad's bottom arm on the left or the Z button on the right,
+   even at 640px wide. */
+.cv-weapon {
+  display: none;
+}
+.cv-bar .weapon-select {
+  gap: 0.5rem;
+}
+.cv-bar .weapon-btn {
+  width: 2.75rem;
+  height: 2.75rem;
+  pointer-events: auto;
   touch-action: none;
 }
 .game-controls {
+  /* Positioning context for the absolutely placed Z / X buttons and
+     the centred pause / restart block (see .zx-cluster / .controls-mid).
+     The custom properties carry the geometry every breakpoint shares:
+     D-pad arm size, this band's top padding, Z / X sizes, and X's
+     centre offset from Z (upper-left). */
+  position: relative;
+  --dpad-arm: 3.25rem;
+  --controls-pad-top: 6px;
+  --jump-size: 4.5rem;
+  --attack-size: 4rem;
+  /* Centre offset X-from-Z: sqrt(45^2 + 54^2) = ~70px, so the
+     64px X and 72px Z circles sit ~2px apart — close enough for
+     one thumb to bridge both (see zxSourcesAt in App.tsx). */
+  --zx-dx: 45px;
+  --zx-dy: 54px;
   flex: 0 0 auto;
-  min-height: 6rem;
+  /* Tall enough for the D-pad cross (3 x 3.25rem = 156px) plus padding. */
+  min-height: 10.375rem;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
-  /* Slim side padding leaves room for the widened ◀ ▶ gap on narrow
-     phones; the lift off the bottom system bar comes from
+  /* Slim side padding leaves room for the D-pad + Z / X buttons on
+     narrow phones; the lift off the bottom system bar comes from
      .game-bottom-spacer below, not from padding here. */
-  padding: 0.375rem 0.75rem 0.5rem;
+  padding: 0.375rem 0.75rem 0.25rem;
   background: #000;
+}
+/* Small round C (weapon cycle) / V (pause) buttons at the bottom
+   of the controller block. On portrait phones C's left edge lines
+   up with the right edge of the D-pad's right arm: the D-pad
+   starts 0.75rem from the left and spans 3 arms, so the left
+   padding is 0.75rem + 3 arms (arm size per breakpoint below),
+   and the weapon selector sits under the stage instead. On wide
+   screens (>=640px) the weapon selector joins this band left of
+   C and C / V shift right to make room (see the 640px block);
+   short landscape centres the whole weapon + C + V group (see
+   the landscape block). The band is 96px tall with 28px of top
+   padding, which drops the pair clear of the D-pad's bottom arm
+   (shifted a full arm down into this band's left side) and of
+   the Z button above; the bottom spacer below the band keeps
+   the pair clear of the phone's bottom system bar. Sits above
+   the pause overlay (z-index) so V can also resume and C can
+   cycle weapons while paused. The bar itself is transparent and
+   lets touches through (only the buttons take pointers), so it
+   never blocks the D-pad's bottom arm. */
+.cv-bar {
+  position: relative;
+  z-index: 20;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 1rem;
+  height: 6rem;
+  padding: 1.75rem 1rem 0.25rem calc(0.75rem + 3 * 3.25rem);
+  background: transparent;
+  pointer-events: none;
+}
+.cv-btn {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.0625rem;
+  width: 3.75rem;
+  height: 3.75rem;
+  min-height: 0;
+  border-radius: 999px;
+  background: radial-gradient(circle at 35% 30%, #4a4a58, #23232e 70%);
+  color: #fff;
+  box-shadow:
+    inset 0 1px 1px rgb(255 255 255 / 0.35),
+    inset 0 -3px 5px rgb(0 0 0 / 0.6),
+    0 2px 5px rgb(0 0 0 / 0.7);
+  outline: 1px solid rgb(255 255 255 / 0.3);
+  touch-action: none;
+  -webkit-tap-highlight-color: transparent;
+  transition: filter 60ms ease, transform 60ms ease;
+}
+.cv-btn[data-pressed="true"] {
+  filter: brightness(1.5);
+  transform: scale(0.94);
+}
+.cv-letter {
+  font-size: 19px;
+  font-weight: 900;
+  line-height: 1;
+}
+.cv-caption {
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  color: rgb(255 255 255 / 0.65);
+}
+/* The D-pad is a 3x3 cross (arms + centre pivot, empty corners);
+   arm size drives the whole control band height.
+   D-pad overall: 156px on narrow phones, 174px from 380px wide
+   (most phones), 180px from 640px — sized so the cross plus the
+   Z / X buttons still fit side by side without overlapping.
+   The whole cross sits a full arm (one up key's height) lower
+   than the control band: the transform moves the hit area
+   with it, and the sector math reads getBoundingClientRect, so
+   input follows the picture. Its bottom arm dips into the C / V
+   band's left side, ending where C's left edge begins; even when
+   height is tight the cross ends above that band's bottom edge,
+   with the bottom spacer (min 48px + safe area) still below it,
+   so it stays clear of the phone's system bar. */
+.dpad {
+  position: relative;
+  grid-template-columns: repeat(3, var(--dpad-arm));
+  grid-template-rows: repeat(3, var(--dpad-arm));
+  transform: translateY(var(--dpad-arm));
+}
+/* Invisible hit-area halo around the cross: a diagonal tap that
+   lands a little past an edge still starts steering (the sector
+   math clamps the point to the pad). The right side needs this
+   most — nothing fences the thumb in there, unlike the left
+   diagonals against the screen edge — but the halo is the same
+   on every side so all four diagonals behave alike. It reaches
+   neither the X button's halo nor under the C / V buttons
+   (their bar sits above), so it steals no other tap. */
+.dpad::before {
+  content: "";
+  position: absolute;
+  inset: -14px;
+}
+@media (min-width: 380px) {
+  .game-controls {
+    /* 3 x 3.625rem = 174px D-pad plus padding. */
+    --dpad-arm: 3.625rem;
+    min-height: 11.5rem;
+  }
+  .cv-bar {
+    /* C's left edge = D-pad left padding + 174px D-pad = 186px. */
+    padding-left: calc(0.75rem + 3 * 3.625rem);
+  }
+}
+.dpad-btn {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  touch-action: none;
+}
+/* Z / X placement. Z (jump, the larger button) sits with its centre
+   76px from the right edge (its right edge keeps a 40px margin on
+   phones), and X (attack) at Z's upper-left, centre offset
+   (--zx-dx, --zx-dy) — near-touching, so one thumb can press both
+   at once (jump while attacking); the input layer bridges the gap.
+   Vertically the pair straddles the centre height of the D-pad's
+   left / right arms — top padding + one arm of downward shift +
+   1.5 arms to the middle row's centre — with Z half of --zx-dy
+   below that line and X half above it, so the midpoint between
+   the two centres is level with the right arm's centre. The
+   cluster overlay itself takes no pointers; only the buttons do,
+   so it cannot block the D-pad. */
+.zx-cluster {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.zx-cluster button {
+  position: absolute;
+  pointer-events: auto;
+}
+.zx-btn-jump {
+  width: var(--jump-size);
+  height: var(--jump-size);
+  right: calc(76px - var(--jump-size) / 2);
+  top: calc(var(--controls-pad-top) + 2.5 * var(--dpad-arm) + var(--zx-dy) / 2 - var(--jump-size) / 2);
+}
+.zx-btn-attack {
+  width: var(--attack-size);
+  height: var(--attack-size);
+  right: calc(76px + var(--zx-dx) - var(--attack-size) / 2);
+  top: calc(var(--controls-pad-top) + 2.5 * var(--dpad-arm) - var(--zx-dy) / 2 - var(--attack-size) / 2);
+}
+/* Invisible hit-area halo around each circle: a thumb centred in
+   the ~2px gap (or rolling between the buttons) still lands on a
+   button, and App.tsx decides jump / attack / both from the touch
+   point's distance to each centre. The C / V bar sits above this
+   (z-index), so the halo never steals their taps. */
+.zx-btn-jump::after,
+.zx-btn-attack::after {
+  content: "";
+  position: absolute;
+  inset: -12px;
+  border-radius: 999px;
+}
+/* Pause / restart block (wide screens only): centred in the band,
+   capped to the free space between the D-pad and the X button so
+   it can never slide under either. */
+.controls-mid {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  max-width: calc(100% - 3 * var(--dpad-arm) - 232px);
+  text-align: center;
+}
+@media (min-width: 640px) {
+  .game-controls {
+    /* 3 x 3.75rem = 180px D-pad plus padding; Z / X grow with it.
+       Centre offset sqrt(54^2 + 58^2) = ~79px against radii
+       36 + 42 = 78px: the same ~1px near-touch as phones, so the
+       pair stays bridgeable by one thumb at this size too. */
+    --dpad-arm: 3.75rem;
+    --jump-size: 5.25rem;
+    --attack-size: 4.5rem;
+    --zx-dx: 54px;
+    --zx-dy: 58px;
+    min-height: 11.875rem;
+  }
+  /* Wide screens: the weapon selector leaves the under-stage row
+     (hidden here) and sits in the C / V band, left of C, so it
+     can never cover the boss HP bar at the canvas top. The row
+     starts at 144px — 12px clear of the D-pad bottom arm, which
+     ends at x=132px in this band — spans 200px (4x44px icons,
+     8px gaps), then a 16px gap puts C at 360-420px and V at
+     436-496px: C / V shifted right by the selector's width from
+     their old 192px start, and even at exactly 640px wide V
+     stays 26px clear of the Z button (522-606px, dipping into
+     this band's top). X ends above the band entirely. */
+  .weapon-under-bar {
+    display: none;
+  }
+  .cv-weapon {
+    display: block;
+  }
+  .cv-bar {
+    padding-left: 9rem;
+  }
 }
 /* Black band under the controls. Flexes equally with .game-stage-wrap
    so the stage + weapon bar + controls block stays centred; the
@@ -192,15 +457,31 @@
     display: none;
   }
   .game-frame {
-    /* Leave >=82px black margins on both sides for the button clusters. */
-    width: min(calc(100vw - 164px), calc((100dvh - 52px) * 16 / 9));
-  }
-  .game-controls .move-cluster {
-    /* Keep the portrait ◀ ▶ widening out of the side margins, where
-       the extra width would push ▶ further over the stage. */
-    gap: 0.625rem;
+    /* Leave >=82px black margins on both sides for the button
+       clusters, and room below the stage for the C / V band
+       (HUD ~52px + band 68px), which stays in flow at the bottom
+       and carries the weapon selector left of C, so the stage
+       stays tall and the selector never overlays the boss HP
+       bar at the canvas top. */
+    width: min(calc(100vw - 164px), calc((100dvh - 120px) * 16 / 9));
   }
   .game-controls {
+    /* Smaller arms to fit the side margin; the full-arm downward
+       shift scales with it (40px here). Z / X shrink too and Z's
+       offset tightens, keeping the same arrangement as portrait:
+       the Z / X midpoint level with the left / right arms' centre,
+       X at Z's upper-left (over the stage's right edge, as Z
+       already was — the side margin is too narrow for both side
+       by side). */
+    --dpad-arm: 2.5rem;
+    --controls-pad-top: 0px;
+    --jump-size: 4rem;
+    --attack-size: 3.5rem;
+    /* Centre offset sqrt(39^2 + 46^2) = ~60px against radii
+       28 + 32 = 60px: near-touching like portrait, one-thumb
+       bridgeable in landscape too. */
+    --zx-dx: 39px;
+    --zx-dy: 46px;
     position: absolute;
     left: 0;
     right: 0;
@@ -215,31 +496,34 @@
   .game-controls button {
     pointer-events: auto;
   }
-  .game-controls .touch-btn {
-    width: 4rem;
-    height: 4rem;
-  }
-  .game-controls .touch-btn-lg {
-    width: 4.5rem;
-    height: 4.5rem;
+  /* The D-pad as a whole takes pointers (not just the arms), so its
+     corner sectors — the diagonal inputs — hit-test too. */
+  .game-controls .dpad {
+    pointer-events: auto;
   }
   .game-controls .controls-center {
     display: none;
   }
-  /* Weapon icons overlay the bottom-centre black margin, clear of the
-     side button clusters and lifted off the bottom system bar. */
-  .weapon-bar {
-    position: absolute;
-    left: 50%;
-    bottom: calc(1.25rem + var(--twsa-safe-area-inset-bottom, 0px));
-    transform: translateX(-50%);
-    z-index: 5;
-    padding: 0.25rem 0.5rem;
-    border-radius: 1.25rem;
-    background: rgb(0 0 0 / 0.55);
+  /* The weapon selector + C / V group stays centred at the
+     bottom here (unlike portrait, where C's left edge aligns
+     with the D-pad's right edge — in landscape the D-pad is in
+     the left side margin, so that alignment would pull the
+     group far off centre), and the band keeps its 68px height
+     so the stage stays tall. The group is 352px wide (200px
+     selector + 16px + C 60px + 16px + V 60px): centred, it
+     clears the D-pad in the left margin and the Z button in
+     the right margin at phone landscape widths, and sits below
+     the stage, clear of the boss HP bar. The under-stage row
+     hides here even below 640px wide. */
+  .weapon-under-bar {
+    display: none;
   }
-  .weapon-bar .weapon-btn {
-    width: 3.25rem;
-    height: 3.25rem;
+  .cv-weapon {
+    display: block;
+  }
+  .cv-bar {
+    height: 4.25rem;
+    justify-content: center;
+    padding: 0 1rem 0.25rem;
   }
 }

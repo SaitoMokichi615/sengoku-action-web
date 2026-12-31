@@ -1,23 +1,39 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type ApiResponse } from "./api";
 import {
-  Game, WEAPON_LABEL, WEAPON_ORDER, powerLevelFor,
+  Game, KATANA_REFLECT_LEVEL, WEAPON_LABEL, WEAPON_ORDER, bombBurstsFor,
+  bombCountFor, bombRadiusFor, katanaFormNames, powerLevelFor, spearFormNames,
+  weaponCombo,
   type GamePhase, type HudState, type WeaponKind,
 } from "./game";
 import { Sfx } from "./audio";
 import { BgmPlayer, BGM_FOR_THEME, type BgmKey, type BgmStatus } from "./bgm";
 import {
-  PRESET_STAGES, customToStage, defaultCustomStage, presetStage,
-  type CustomStageData, type PresetStageId, type Theme,
+  ENEMY_CELL_KINDS, customToStage, defaultCustomStage, presetStage,
+  presetStageWithDraft,
+  type CustomStageData, type PresetStageId, type StageDef, type Theme,
 } from "./stages";
 import { Editor, type EditorInitial } from "./Editor";
+import { AdminEditor } from "./AdminEditor";
+import { adminApi, type DraftsResponse } from "./adminDrafts";
+import { effectiveBossParams, type BossKind, type BossParams } from "./bossParams";
 // Standalone edition: title illustrations are plain files under
 // assets/media/ next to index.html (not bundled). If they have not been
 // uploaded yet the <img> hides itself on error and the title screen
 // still shows the title and 開始 button over black.
 const titleIllustration = "assets/media/title-illustration.webp";
 const titleIllustrationPortrait = "assets/media/title-illustration-portrait.webp";
+
+// Build-time flag set by build.mjs (see globals.d.ts). The default
+// build -- the one committed for GitHub Pages -- defines it as false,
+// and every admin-editor reference below sits behind it, so the
+// bundler's dead-code elimination drops AdminEditor.tsx,
+// adminDrafts.ts and the entry UI from assets/game.js entirely: the
+// Pages build contains no admin code at all. `bun run build:admin`
+// defines it as true for a local admin-enabled build. The custom map
+// editor (Editor.tsx) is NOT behind this flag and stays in both.
+const EMPTY_DRAFTS: DraftsResponse = { stages: [], bosses: [], isOwner: false };
 
 function fmtTime(ms: number) {
   const totalSec = ms / 1000;
@@ -27,19 +43,43 @@ function fmtTime(ms: number) {
 }
 
 const COMBO_LABEL: Record<WeaponKind, string[]> = {
-  katana: ["", "刀 1段目 横斬り", "刀 2段目 切り返し", "刀 3段目 大斬り!",
-    "刀 4段目!", "刀 5段目!", "刀 6段目!"],
-  spear: ["", "槍 突き", "槍 薙ぎ払い!"],
+  katana: [""],
+  spear: [""],
   gun: ["", "鉄砲 発砲!"],
   bomb: ["", "爆弾 投擲!"],
 };
+/** HUD combo label: katana / spear stages name the move of the form
+ *  （振り下ろし / 切り上げ / 居合 / 三連突き・一 / 薙ぎ払い / 突進）; bombs
+ *  show what the current level does (wide blast / double / 2 bombs). */
+function comboLabel(hud: HudState): string {
+  if (hud.weapon === "katana" && hud.combo > 0) {
+    const stage = weaponCombo("katana", hud.powerLevel)[hud.combo - 1];
+    const bang = stage?.kind === "rising" || stage?.kind === "slam" ||
+      stage?.kind === "thrust" || stage?.kind === "iai" ? "!" : "";
+    return `刀 ${hud.combo}段目 ${stage?.name ?? ""}${bang}`;
+  }
+  if (hud.weapon === "spear" && hud.combo > 0) {
+    const stage = weaponCombo("spear", hud.powerLevel)[hud.combo - 1];
+    const bang = stage?.spearKind === "spearSweep" ||
+      stage?.spearKind === "spearRush" ? "!" : "";
+    return `槍 ${hud.combo}段目 ${stage?.name ?? ""}${bang}`;
+  }
+  if (hud.weapon === "bomb" && hud.combo > 0) {
+    if (bombCountFor(hud.powerLevel) > 1) return "爆弾 2個同時投擲!";
+    if (bombBurstsFor(hud.powerLevel) > 1) return "爆弾 二重爆発!";
+    if (hud.powerLevel >= 1) return "爆弾 広範囲投擲!";
+    return "爆弾 投擲!";
+  }
+  return COMBO_LABEL[hud.weapon][hud.combo] ?? "";
+}
 const ATTACK_GLYPH: Record<WeaponKind, string> = {
   katana: "斬", spear: "突", gun: "撃", bomb: "投",
 };
-const THEME_LABEL: Record<Theme, string> = { town: "城下", bamboo: "竹林", castle: "城郭", karakuri: "屋敷", tenshu: "天守閣" };
+const THEME_LABEL: Record<Theme, string> = { field: "野戦", town: "城下", bamboo: "竹林", castle: "城郭", karakuri: "屋敷", tenshu: "天守閣" };
 
-/** Small hand-drawn SVG icon per weapon (no image assets). */
-function WeaponIcon({ weapon }: { weapon: WeaponKind }) {
+/** Small hand-drawn SVG icon per weapon (no image assets). The bomb
+ *  icon grows with the koban power level, like the in-game bomb. */
+function WeaponIcon({ weapon, powerLevel = 0 }: { weapon: WeaponKind; powerLevel?: number }) {
   const common = {
     viewBox: "0 0 48 48", className: "h-7 w-7 sm:h-8 sm:w-8",
     fill: "none", stroke: "currentColor", strokeWidth: 3,
@@ -71,15 +111,21 @@ function WeaponIcon({ weapon }: { weapon: WeaponKind }) {
           <path d="M22 27 q1 5 -3 7" strokeWidth={2.5} />
         </svg>
       );
-    case "bomb":
+    case "bomb": {
+      // Radius 12 -> 13.3 -> 14.6 -> 16 in the 48px viewBox (damped
+      // vs the in-game x1.14/Lv so the fuse stays inside the icon).
+      const r = 12 * (1 + 0.11 * Math.min(Math.max(powerLevel, 0), 3));
+      const top = 31 - r;
+      const capHalf = 4 * (r / 12);
       return (
         <svg {...common}>
-          <circle cx={23} cy={31} r={12} fill="currentColor" stroke="none" />
-          <path d="M19 20 h8" strokeWidth={5} />
-          <path d="M24 18 Q26 11 33 9" strokeWidth={2.5} />
+          <circle cx={23} cy={31} r={r} fill="currentColor" stroke="none" />
+          <path d={`M${23 - capHalf} ${top + 1} h${capHalf * 2}`} strokeWidth={5} />
+          <path d={`M24 ${top - 1} Q26 ${top - 8} 33 ${top - 10}`} strokeWidth={2.5} />
           <path d="M36 4 v6 M33 7 h6 M34 5 l4 4 M38 5 l-4 4" stroke="#ffd75e" strokeWidth={2.5} />
         </svg>
       );
+    }
   }
 }
 
@@ -89,13 +135,15 @@ function WeaponIcon({ weapon }: { weapon: WeaponKind }) {
  * along the bottom edge; cooldowns keep ticking while another weapon is out.
  */
 function WeaponSelect({
-  hud, onSelect,
+  hud, onSelect, compact = false,
 }: {
   hud: HudState;
   onSelect: (w: WeaponKind) => void;
+  /** Smaller icons for the in-play selector rows (under-stage / C's left). */
+  compact?: boolean;
 }) {
   return (
-    <div role="radiogroup" aria-label="武器選択" className="flex items-center gap-2 sm:gap-2.5">
+    <div role="radiogroup" aria-label="武器選択" className="weapon-select flex items-center gap-2 sm:gap-2.5">
       {WEAPON_ORDER.map((w) => {
         const selected = hud.weapon === w;
         const ready = hud.cooldownReady[w];
@@ -106,20 +154,20 @@ function WeaponSelect({
         return (
           <button
             key={w} type="button" role="radio" aria-checked={selected}
-            aria-label={`武器：${WEAPON_LABEL[w]}（${stateLabel}）`}
+            aria-label={`武器：${WEAPON_LABEL[w]}${w === "katana" ? `（Lv${hud.powerLevel}：${katanaFormNames(hud.powerLevel).join("→")}、${hud.powerLevel >= KATANA_REFLECT_LEVEL ? "弓と手裏剣をはじき返し可" : "弓と手裏剣は斬り落としのみ"}）` : w === "spear" ? `（Lv${hud.powerLevel}：${spearFormNames(hud.powerLevel).join("→")}、弓と手裏剣は斬り落としのみ）` : w === "bomb" ? `（${bombCountFor(hud.powerLevel)}個・爆風範囲${bombRadiusFor(hud.powerLevel)}・爆破${bombBurstsFor(hud.powerLevel)}回）` : ""}（${stateLabel}）`}
             // Pointer-down (not click) so a second finger can switch weapons
             // while the first keeps holding movement. Click covers keyboard.
             onPointerDown={(e) => { e.preventDefault(); onSelect(w); }}
             onClick={() => onSelect(w)}
             onContextMenu={(e) => e.preventDefault()}
-            className={`weapon-btn relative flex h-[3.75rem] w-[3.75rem] touch-none select-none flex-col items-center justify-center gap-0.5 overflow-hidden rounded-2xl transition active:scale-95 sm:h-16 sm:w-16 ${
+            className={`weapon-btn relative flex touch-none select-none flex-col items-center justify-center gap-0.5 overflow-hidden rounded-2xl transition active:scale-95 ${compact ? "h-11 w-11 sm:h-12 sm:w-12" : "h-[3.75rem] w-[3.75rem] sm:h-16 sm:w-16"} ${
               selected
                 ? "bg-[#c0392b] text-white shadow-lg ring-2 ring-[#ffd75e]"
                 : "bg-white/10 text-white/75 ring-1 ring-white/25"
             }`}
           >
             <span className={cooling ? "opacity-45" : ""}>
-              <WeaponIcon weapon={w} />
+              <WeaponIcon weapon={w} powerLevel={hud.powerLevel} />
             </span>
             <span className="text-[10px] font-bold leading-none">{WEAPON_LABEL[w]}</span>
             {(w === "gun" || w === "bomb") && (
@@ -138,11 +186,102 @@ function WeaponSelect({
 }
 const STAGE_IDS: PresetStageId[] = ["stage1", "stage2", "stage3", "stage4", "stage5"];
 
+/**
+ * Preset stages with saved admin drafts applied (stage grid and/or
+ * boss numbers). Only called when __SENGOKU_ADMIN__ is true; in the
+ * GitHub Pages build this function -- and presetStageWithDraft /
+ * bossParams with it -- is eliminated from the bundle.
+ */
+function effectiveStagesWithDrafts(drafts: DraftsResponse | undefined): StageDef[] {
+  const bossKindFor: Partial<Record<PresetStageId, BossKind>> = {
+    stage3: "hanzo", stage5: "daimyo",
+  };
+  return STAGE_IDS.map((stageId) => {
+    const draft = drafts?.stages.find((s) => s.stageId === stageId);
+    const kind = bossKindFor[stageId];
+    const bossDraft = kind
+      ? drafts?.bosses.find((b) => b.kind === kind)
+      : undefined;
+    return presetStageWithDraft(
+      stageId,
+      draft
+        ? {
+            name: draft.name, theme: draft.theme,
+            widthTiles: draft.widthTiles, cells: draft.cells,
+          }
+        : null,
+      kind && bossDraft ? effectiveBossParams(kind, bossDraft.params) : null,
+    );
+  });
+}
+
 type CustomStageRow = ApiResponse<typeof api, "listCustomStages">["stages"][number];
 
 type Current =
   | { kind: "preset"; stageId: PresetStageId }
   | { kind: "custom"; id?: number; name: string; testPlay: boolean };
+
+/** One on-screen pad control: D-pad arms (up = jump, down = drop
+ *  through / fast-fall) and the Z (jump) / X (attack) buttons. */
+type PadSource = "left" | "right" | "up" | "down" | "attack" | "jump";
+
+/**
+ * Which D-pad directions a touch point holds, from its position
+ * relative to the cross (dx / dy in [-1, 1], 0 = centre pivot,
+ * arm boundaries at ±1/3). The math is mirror-symmetric, so all
+ * four diagonals (◀▲ ◀▼ ▶▲ ▶▼) engage identically; what used to
+ * make the right diagonals feel broken was everything around it:
+ * the thumb rolling ▶ -> ▶▲ crosses the pad's right edge (the
+ * left diagonals are fenced in by the screen edge), and a thumb
+ * bridging two arms centres near the inner corner (±1/3, ±1/3),
+ * which the old 0.34 axis threshold left in a dead spot.
+ *
+ * - Coordinates clamp to the pad, so overshooting an edge reads
+ *   as pressing that edge instead of dropping the input; only a
+ *   point far past the pad (> 1.5) releases, and sliding back in
+ *   re-engages (the caller tracks the finger on window moves).
+ * - The axis threshold (0.25) sits inside the inner corner, so
+ *   bridging two arms registers the diagonal, while the ratio
+ *   test keeps a press centred on one arm single-direction even
+ *   when the thumb sits a little toward a corner.
+ * - `prev` (what this finger held a moment ago) adds hysteresis:
+ *   rolling from one arm into a diagonal needs a gentler ratio
+ *   than a fresh tap, and an engaged diagonal holds until the
+ *   thumb is clearly back on one arm, so ▶▲ doesn't flicker
+ *   between ▶ and ▲ mid-roll. Same numbers on every side.
+ */
+function dpadSourcesForPoint(
+  rect: DOMRect, clientX: number, clientY: number,
+  prev: ReadonlySet<PadSource>,
+): Set<PadSource> {
+  const rawDx = ((clientX - rect.left) / rect.width) * 2 - 1;
+  const rawDy = ((clientY - rect.top) / rect.height) * 2 - 1;
+  const out = new Set<PadSource>();
+  if (Math.abs(rawDx) > 1.5 || Math.abs(rawDy) > 1.5) return out;
+  const dx = Math.max(-1, Math.min(1, rawDx));
+  const dy = Math.max(-1, Math.min(1, rawDy));
+  const ax = Math.abs(dx);
+  const ay = Math.abs(dy);
+  if (Math.max(ax, ay) < 0.18) return out; // centre pivot dead zone
+  const horizontal: PadSource = dx < 0 ? "left" : "right";
+  const vertical: PadSource = dy < 0 ? "up" : "down";
+  // Fresh tap: strict ratio. Roll-in from the other axis or
+  // holding an engaged diagonal: gentler, so the diagonal is
+  // easy to enter by sliding and doesn't drop out mid-roll.
+  const axisFor = (held: boolean, otherHeld: boolean) =>
+    held ? 0.16 : otherHeld ? 0.22 : 0.25;
+  const ratioFor = (held: boolean, otherHeld: boolean) =>
+    held ? 0.4 : otherHeld ? 0.42 : 0.52;
+  const prevH = prev.has("left") || prev.has("right");
+  const prevV = prev.has("up") || prev.has("down");
+  if (ax > axisFor(prev.has(horizontal), prevV)
+    && ax > ay * ratioFor(prev.has(horizontal), prevV))
+    out.add(horizontal);
+  if (ay > axisFor(prev.has(vertical), prevH)
+    && ay > ax * ratioFor(prev.has(vertical), prevH))
+    out.add(vertical);
+  return out;
+}
 
 export function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -161,6 +300,10 @@ export function App() {
   // title screen, so this only ever flips true -> false.
   const [titleScreen, setTitleScreen] = useState(true);
   const [paused, setPaused] = useState(false);
+  // Which small round button (C = weapon cycle / V = pause) is
+  // currently held, for the pressed-in visual only; the action
+  // fires on pointer-down.
+  const [pressedCv, setPressedCv] = useState<"c" | "v" | null>(null);
   const [hud, setHud] = useState<HudState>({
     hp: 5, maxHp: 5, kills: 0, totalEnemies: 13, timeMs: 0, combo: 0,
     weapon: "katana", koban: 0, powerLevel: 0, powerNext: 8,
@@ -210,11 +353,140 @@ export function App() {
   const [editorVisible, setEditorVisible] = useState(false);
   const [editorInitial, setEditorInitial] = useState<EditorInitial>(() => defaultCustomStage());
   const [editorKey, setEditorKey] = useState(0);
+  // Admin editor prototype (preset-stage drafts). Kept mounted while
+  // test-playing a draft so edits / unlock state survive, like the
+  // map editor. Drafts never affect the shipped stages or records.
+  const [adminOpen, setAdminOpen] = useState(false);
+  const [adminVisible, setAdminVisible] = useState(false);
+  const testPlayReturnRef = useRef<"editor" | "admin">("editor");
   const settingsLoaded = useRef(false);
   const currentRef = useRef(current);
   currentRef.current = current;
   const editorVisibleRef = useRef(editorVisible);
   editorVisibleRef.current = editorVisible;
+  const adminVisibleRef = useRef(adminVisible);
+  adminVisibleRef.current = adminVisible;
+
+  // --- unified input sources (D-pad / A・B buttons / keyboard) -------
+  // Every physical holder (a finger on a D-pad arm, the A button, a
+  // keyboard key) registers under its own holder id, so overlaps —
+  // ◀ held while ▲ jumps, A held while ▲ is released, X released
+  // while B is still down — never cancel each other. The game only
+  // sees transitions: a press for each new holder, a release when
+  // the last holder of that action lets go.
+  const inputRef = useRef({
+    left: new Set<string>(), right: new Set<string>(),
+    jump: new Set<string>(), attack: new Set<string>(), down: new Set<string>(),
+  });
+  // Touch pointers -> pad sources they currently hold (thumb-slide /
+  // diagonal recomputation, cleanup when a finger lifts anywhere).
+  const pointerSourcesRef = useRef(new Map<number, Set<PadSource>>());
+  // Fingers currently steering on the D-pad. They are followed on
+  // window pointermove (not the pad's own boundary events), so
+  // rolling past the pad's edge — easy on the right, where no
+  // screen edge fences the thumb in — keeps the direction held
+  // instead of cutting it the moment the point leaves the cross.
+  const dpadPointersRef = useRef(new Set<number>());
+  const dpadRef = useRef<HTMLDivElement>(null);
+  const [pressedPad, setPressedPad] = useState<ReadonlySet<PadSource>>(new Set());
+
+  const syncMove = useCallback(() => {
+    const { left, right } = inputRef.current;
+    gameRef.current?.setMove(
+      left.size > 0 && right.size === 0 ? -1
+        : right.size > 0 && left.size === 0 ? 1 : 0);
+  }, []);
+
+  const pressSource = useCallback((source: PadSource, holder: string) => {
+    const input = inputRef.current;
+    const game = gameRef.current;
+    switch (source) {
+      case "left": input.left.add(holder); syncMove(); break;
+      case "right": input.right.add(holder); syncMove(); break;
+      case "up":
+      case "jump":
+        // D-pad ▲ and A are the same jump (buffer / coyote / variable
+        // height included); each holder re-buffers on its own press.
+        if (!input.jump.has(holder)) { input.jump.add(holder); game?.pressJump(); }
+        break;
+      case "down":
+        if (!input.down.has(holder)) {
+          input.down.add(holder);
+          game?.setDown(true);
+          game?.pressDown();
+        }
+        break;
+      case "attack":
+        if (!input.attack.has(holder)) { input.attack.add(holder); game?.pressAttack(); }
+        break;
+    }
+  }, [syncMove]);
+
+  const releaseSource = useCallback((source: PadSource, holder: string) => {
+    const input = inputRef.current;
+    const game = gameRef.current;
+    switch (source) {
+      case "left": input.left.delete(holder); syncMove(); break;
+      case "right": input.right.delete(holder); syncMove(); break;
+      case "up":
+      case "jump":
+        input.jump.delete(holder);
+        if (input.jump.size === 0) game?.releaseJump();
+        break;
+      case "down":
+        input.down.delete(holder);
+        if (input.down.size === 0) game?.setDown(false);
+        break;
+      case "attack":
+        input.attack.delete(holder);
+        if (input.attack.size === 0) game?.releaseAttack();
+        break;
+    }
+  }, [syncMove]);
+
+  const refreshPressedPad = useCallback(() => {
+    const union = new Set<PadSource>();
+    for (const sources of pointerSourcesRef.current.values())
+      for (const s of sources) union.add(s);
+    setPressedPad(union);
+  }, []);
+
+  /** Set the pad sources one touch pointer holds, diffing against
+   *  what it held a moment ago (thumb sliding across the D-pad,
+   *  diagonal sectors, finger lifting off the pad). */
+  const setPointerSources = useCallback((pointerId: number, next: Set<PadSource>) => {
+    const prev = pointerSourcesRef.current.get(pointerId) ?? new Set<PadSource>();
+    for (const s of prev) if (!next.has(s)) releaseSource(s, `ptr:${pointerId}:${s}`);
+    for (const s of next) if (!prev.has(s)) pressSource(s, `ptr:${pointerId}:${s}`);
+    if (next.size === 0) pointerSourcesRef.current.delete(pointerId);
+    else pointerSourcesRef.current.set(pointerId, next);
+    refreshPressedPad();
+  }, [pressSource, releaseSource, refreshPressedPad]);
+
+  const clearAllInput = useCallback(() => {
+    const input = inputRef.current;
+    input.left.clear(); input.right.clear(); input.jump.clear();
+    input.attack.clear(); input.down.clear();
+    pointerSourcesRef.current.clear();
+    dpadPointersRef.current.clear();
+    setPressedPad(new Set());
+    gameRef.current?.clearInput();
+  }, []);
+
+  // A finger lifting anywhere (even off the pad) releases its sources.
+  useEffect(() => {
+    const release = (e: PointerEvent) => {
+      dpadPointersRef.current.delete(e.pointerId);
+      if (pointerSourcesRef.current.has(e.pointerId))
+        setPointerSources(e.pointerId, new Set());
+    };
+    window.addEventListener("pointerup", release);
+    window.addEventListener("pointercancel", release);
+    return () => {
+      window.removeEventListener("pointerup", release);
+      window.removeEventListener("pointercancel", release);
+    };
+  }, [setPointerSources]);
 
   const queryClient = useQueryClient();
   // staleTime + no refetch-on-focus: with the defaults (staleTime 0)
@@ -233,6 +505,42 @@ export function App() {
     queryFn: () => api.listCustomStages({}),
     staleTime: 60_000, refetchOnWindowFocus: false,
   });
+  // Admin-editor drafts ARE the main game now: a saved stage / boss
+  // draft replaces the shipped preset at stage select and on start,
+  // with no chat report needed; discarding it restores the shipped
+  // layout. Same query key the admin editor writes through
+  // setQueryData, so a save reflects immediately without a reload.
+  // Reading drafts is open to every viewer (a saved draft is the
+  // stage everyone plays); only saving/discarding is owner-only.
+  const presetDrafts = useQuery({
+    // The key itself is gated so no draft identifier reaches the
+    // Pages bundle; the admin editor writes through ["presetDrafts"].
+    queryKey: __SENGOKU_ADMIN__ ? ["presetDrafts"] : ["shippedPresets"],
+    // Pages build: __SENGOKU_ADMIN__ is false, this branch is eliminated
+    // and no draft storage is read -- the shipped presets are played.
+    queryFn: __SENGOKU_ADMIN__
+      ? () => adminApi.getPresetDrafts({})
+      : async () => EMPTY_DRAFTS,
+    staleTime: 30_000, refetchOnWindowFocus: false, retry: false,
+  });
+  const effectiveStages = useMemo<StageDef[]>(
+    // Pages build: no drafts exist, play the shipped presets as-is.
+    () => __SENGOKU_ADMIN__
+      ? effectiveStagesWithDrafts(presetDrafts.data)
+      : STAGE_IDS.map((id) => presetStage(id)),
+    [presetDrafts.data],
+  );
+  const effectiveStagesRef = useRef(effectiveStages);
+  effectiveStagesRef.current = effectiveStages;
+  const effectiveStage = useCallback(
+    (stageId: PresetStageId): StageDef =>
+      effectiveStagesRef.current[STAGE_IDS.indexOf(stageId)] ?? presetStage(stageId),
+    [],
+  );
+  const draftStageIds = useMemo(
+    () => new Set((presetDrafts.data?.stages ?? []).map((s) => s.stageId)),
+    [presetDrafts.data],
+  );
 
   // Loading overlay: until the saved data (records / unlocks /
   // koban), the custom stages, and the BGM (title track buffered
@@ -248,7 +556,11 @@ export function App() {
   // blocks again (stage starts have their own BGM gate below; a
   // mid-play stall only gets the pill / HUD note). A 250ms delay
   // keeps instant loads from flashing it.
-  const dataLoading = state.isLoading || customStages.isLoading;
+  // Drafts count as data: starting before they load would play the
+  // shipped layout instead of the saved edit. A failed draft load
+  // still completes — isLoading goes false on error.
+  const dataLoading = state.isLoading || customStages.isLoading
+    || presetDrafts.isLoading;
   const bgmReady = muted || volume === 0 || bgmVolume === 0
     || bgmStatus === "playing" || bgmStatus === "blocked" || titleBgmReady;
   const initialLoading = dataLoading || !bgmReady;
@@ -270,9 +582,9 @@ export function App() {
     return () => clearTimeout(t);
   }, [anyLoading]);
   const initialBlocking = !initialLoadDone && !loadTimedOut && initialLoading;
-  const loadingBlocking = loadingShown && phase === "title" && !editorVisible
+  const loadingBlocking = loadingShown && phase === "title" && !editorVisible && !adminVisible
     && initialBlocking;
-  const loadingPill = loadingShown && phase === "title" && !editorVisible
+  const loadingPill = loadingShown && phase === "title" && !editorVisible && !adminVisible
     && anyLoading && !loadingBlocking;
 
   const saveClear = useMutation({
@@ -477,9 +789,9 @@ export function App() {
   // into silence. Only one track is warmed here; tapping a different
   // stage card warms that track on pointerdown (below).
   useEffect(() => {
-    if (phase === "title" && !titleScreen && !editorVisible)
+    if (phase === "title" && !titleScreen && !editorVisible && !adminVisible)
       bgmRef.current?.warm(trackRef.current);
-  }, [phase, titleScreen, editorVisible]);
+  }, [phase, titleScreen, editorVisible, adminVisible]);
 
   const bgmAudible = !muted && volume > 0 && bgmVolume > 0;
 
@@ -493,13 +805,13 @@ export function App() {
     setStageBgmWait(null);
     const game = gameRef.current;
     if (!game) return;
-    game.clearInput();
+    clearAllInput();
     setResult(null);
     setPaused(false);
     setNotice("");
     game.beginPlay();
     setPhase("playing");
-  }, []);
+  }, [clearAllInput]);
 
   const beginCurrent = useCallback(() => {
     if (stageBgmWaitRef.current) return;
@@ -527,7 +839,7 @@ export function App() {
       setPhase("playing");
       return;
     }
-    game.clearInput();
+    clearAllInput();
     if (game.phase === "playing") game.paused = true; // retry: freeze the old run
     const token = ++stageBgmWaitTokenRef.current;
     stageBgmWaitRef.current = { key, token };
@@ -541,7 +853,7 @@ export function App() {
     // anyway (the HUD pill keeps showing the BGM state).
     stageBgmTimeoutRef.current = window.setTimeout(
       () => finishStageBgmWait(token), 60_000);
-  }, [bgmAudible, finishStageBgmWait]);
+  }, [bgmAudible, finishStageBgmWait, clearAllInput]);
 
   // Release the stage-BGM gate the moment the track sounds (polled:
   // the status callback alone can miss it when a crossfade tail kept
@@ -570,9 +882,11 @@ export function App() {
     game.setKobanEarning(true);
     setEditorOpen(false);
     setEditorVisible(false);
-    game.setStage(presetStage(stageId));
+    setAdminVisible(false);
+    // Saved admin-editor draft if there is one, shipped preset else.
+    game.setStage(effectiveStage(stageId));
     beginCurrent();
-  }, [beginCurrent]);
+  }, [beginCurrent, effectiveStage]);
 
   const startCustom = useCallback((row: CustomStageRow) => {
     if (stageBgmWaitRef.current) return;
@@ -585,6 +899,7 @@ export function App() {
     game.setKobanEarning(true);
     setEditorOpen(false);
     setEditorVisible(false);
+    setAdminVisible(false);
     game.setStage(customToStage(
       { name: row.name, theme: row.theme, widthTiles: row.widthTiles, cells: row.cells },
       `custom-${row.id}`,
@@ -601,10 +916,48 @@ export function App() {
     currentRef.current = cur;
     trackRef.current = BGM_FOR_THEME[data.theme];
     game.setKobanEarning(false); // test play neither earns nor loses koban
+    testPlayReturnRef.current = "editor";
     setEditorVisible(false); // editor stays mounted (hidden) so edits survive
     game.setStage(customToStage(data, "custom-test"));
     beginCurrent();
   }, [beginCurrent]);
+
+  // Admin-editor draft test play: exactly the stage the main game
+  // would play with this draft saved (presetStageWithDraft), but
+  // records and koban are untouched (testPlay, no saved id, koban
+  // earning off) so trying an unsaved edit costs nothing. A plain
+  // gated function (not useCallback) so the whole body -- and
+  // presetStageWithDraft with it -- is eliminated from the Pages
+  // build; recreating it per render is fine for an admin prop.
+  const testPlayPresetDraft = __SENGOKU_ADMIN__ ? (
+    stageId: PresetStageId, data: CustomStageData, bossParams: BossParams | null,
+  ) => {
+    if (stageBgmWaitRef.current) return;
+    const game = gameRef.current;
+    if (!game) return;
+    const original = presetStage(stageId);
+    const stage = presetStageWithDraft(stageId, data, bossParams);
+    stage.id = `preset-draft-${stageId}`;
+    const cur: Current = {
+      kind: "custom", name: `${original.name} 下書きテスト`, testPlay: true,
+    };
+    setCurrent(cur);
+    currentRef.current = cur;
+    trackRef.current = stageId;
+    game.setKobanEarning(false);
+    testPlayReturnRef.current = "admin";
+    setAdminVisible(false); // admin stays mounted (hidden) so edits survive
+    setEditorVisible(false);
+    game.setStage(stage);
+    beginCurrent();
+  } : () => {};
+
+  const openAdmin = useCallback(() => {
+    if (stageBgmWaitRef.current) return;
+    bgmRef.current?.play("title");
+    setAdminOpen(true);
+    setAdminVisible(true);
+  }, []);
 
   const backToEditor = useCallback(() => {
     if (stageBgmWaitRef.current) return;
@@ -616,7 +969,8 @@ export function App() {
     }
     setPaused(false);
     setPhase("title");
-    setEditorVisible(true);
+    if (testPlayReturnRef.current === "admin") setAdminVisible(true);
+    else setEditorVisible(true);
   }, []);
 
   const openEditor = useCallback((initial: EditorInitial) => {
@@ -643,6 +997,7 @@ export function App() {
 
   const toTitle = useCallback(() => {
     if (stageBgmWaitRef.current) return;
+    setAdminVisible(false);
     setTitleScreen(false); // 「ステージ選択へ」 never returns to the title screen
     bgmRef.current?.play("title");
     const game = gameRef.current;
@@ -659,14 +1014,25 @@ export function App() {
     const game = gameRef.current;
     if (!game || game.phase !== "playing") return;
     game.paused = !game.paused;
+    // Pausing drops held input (the touch buttons unmount anyway):
+    // a held attack must not resume by itself after unpausing.
+    if (game.paused) clearAllInput();
     setPaused(game.paused);
     bgmRef.current?.setDucked(game.paused);
-  }, []);
+  }, [clearAllInput]);
 
   const selectWeapon = useCallback((w: WeaponKind) => {
     if (stageBgmWaitRef.current) return;
     sfxRef.current?.unlock();
     gameRef.current?.setWeapon(w);
+  }, []);
+
+  // C button: cycle 刀 -> 槍 -> 鉄砲 -> 爆弾. The weapon icon row
+  // follows via the HUD state setWeapon emits.
+  const cycleWeaponSelect = useCallback(() => {
+    if (stageBgmWaitRef.current) return;
+    sfxRef.current?.unlock();
+    gameRef.current?.cycleWeapon();
   }, []);
 
   const applySound = useCallback((vol: number, mute: boolean, bgmVol: number) => {
@@ -682,16 +1048,16 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Keyboard controls
+  // Keyboard controls, mirroring the on-screen pad: arrow keys =
+  // D-pad (↑ jump, ↓ drop through one-way floors / fast-fall),
+  // Z = jump, X = attack, C = cycle weapon, V = pause / resume.
+  // Legacy keys (WASD, Space, J/K, Shift/Tab, 1-4, Enter/P/Esc)
+  // keep working. Keys register as holders in the same input pool
+  // as the pad, so a key and a finger holding the same action
+  // don't cancel each other.
   useEffect(() => {
-    const held = new Set<string>();
-    const syncMove = () => {
-      const left = held.has("left");
-      const right = held.has("right");
-      gameRef.current?.setMove(left === right ? 0 : left ? -1 : 1);
-    };
     const down = (e: KeyboardEvent) => {
-      if (editorVisibleRef.current) return;
+      if (editorVisibleRef.current || adminVisibleRef.current) return;
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === "INPUT" || target.tagName === "SELECT" || target.tagName === "TEXTAREA")) return;
       const k = e.key.toLowerCase();
@@ -702,57 +1068,220 @@ export function App() {
       if (e.repeat) return;
       const game = gameRef.current;
       if (!game) return;
-      if (k === "arrowleft" || k === "a") { held.add("left"); syncMove(); }
-      else if (k === "arrowright" || k === "d") { held.add("right"); syncMove(); }
+      const holder = `key:${k}`;
+      if (k === "arrowleft" || k === "a") pressSource("left", holder);
+      else if (k === "arrowright" || k === "d") pressSource("right", holder);
       else if (k === " " || k === "z" || k === "arrowup" || k === "w") {
         sfxRef.current?.unlock();
-        game.pressJump();
+        pressSource("jump", holder);
+      } else if (k === "arrowdown" || k === "s") {
+        sfxRef.current?.unlock();
+        pressSource("down", holder);
       } else if (k === "x" || k === "j" || k === "k") {
         sfxRef.current?.unlock();
-        game.pressAttack();
-      } else if (k === "c" || k === "tab") {
+        pressSource("attack", holder);
+      } else if (k === "c" || k === "tab" || k === "shift") {
+        // C = weapon-cycle button; Shift / Tab kept from before.
         e.preventDefault();
         sfxRef.current?.unlock();
         game.cycleWeapon();
       } else if (k === "1" || k === "2" || k === "3" || k === "4") {
         sfxRef.current?.unlock();
         game.setWeapon(WEAPON_ORDER[Number(k) - 1] ?? "katana");
-      } else if (k === "p" || k === "escape") togglePause();
+      } else if (k === "v" || k === "p" || k === "escape") togglePause();
       else if (k === "enter") {
+        // Enter = pause / resume while playing (same as V); on the
+        // title and result screens it keeps its start / retry role.
         if (titleScreen && phase === "title") startFromTitle();
-        else if (phase !== "playing") beginCurrent();
+        else if (phase === "playing") togglePause();
+        else beginCurrent();
       }
     };
     const up = (e: KeyboardEvent) => {
       const k = e.key.toLowerCase();
-      if (k === "arrowleft" || k === "a") { held.delete("left"); syncMove(); }
-      else if (k === "arrowright" || k === "d") { held.delete("right"); syncMove(); }
-      else if (k === " " || k === "z" || k === "arrowup" || k === "w") {
-        gameRef.current?.releaseJump();
-      }
+      const holder = `key:${k}`;
+      if (k === "arrowleft" || k === "a") releaseSource("left", holder);
+      else if (k === "arrowright" || k === "d") releaseSource("right", holder);
+      else if (k === " " || k === "z" || k === "arrowup" || k === "w")
+        releaseSource("jump", holder);
+      else if (k === "arrowdown" || k === "s") releaseSource("down", holder);
+      else if (k === "x" || k === "j" || k === "k") releaseSource("attack", holder);
     };
+    // Losing focus mid-hold must not leave attack / movement stuck on.
+    const blur = () => clearAllInput();
     window.addEventListener("keydown", down);
     window.addEventListener("keyup", up);
+    window.addEventListener("blur", blur);
     return () => {
       window.removeEventListener("keydown", down);
       window.removeEventListener("keyup", up);
+      window.removeEventListener("blur", blur);
     };
-  }, [phase, titleScreen, startFromTitle, beginCurrent, togglePause]);
+  }, [phase, titleScreen, startFromTitle, beginCurrent, togglePause,
+    pressSource, releaseSource, clearAllInput]);
 
-  // Touch / pointer buttons (multi-touch via pointer capture per button)
-  const holdProps = (onDown: () => void, onUp?: () => void) => ({
+  // --- Pad: D-pad (left) + X (attack) / Z (jump) buttons (right) --
+  // The D-pad is one pointer surface: the thumb's position picks an
+  // 8-way sector, so sliding ◀ -> ◀▲ runs and jumps without lifting,
+  // and each finger is tracked separately (D-pad + Z/X multi-touch).
+  // Implicit pointer capture is released so boundary / move events
+  // follow the finger across arms and buttons.
+  const releaseCapture = (e: React.PointerEvent) => {
+    try { (e.target as Element).releasePointerCapture(e.pointerId); }
+    catch { /* mouse pointers hold no implicit capture */ }
+  };
+  const dpadSourcesAt = (
+    clientX: number, clientY: number, prev: ReadonlySet<PadSource>,
+  ): Set<PadSource> => {
+    const rect = dpadRef.current?.getBoundingClientRect();
+    if (!rect) return new Set();
+    return dpadSourcesForPoint(rect, clientX, clientY, prev);
+  };
+  // A steering finger is followed wherever it slides (window
+  // move), with the position clamped to the pad in
+  // dpadSourcesForPoint: rolling ▶ -> ▶▲ across the pad's right
+  // edge keeps both directions, exactly like the left diagonals
+  // that the screen edge keeps inside. No pointer-leave release:
+  // leaving the cross is part of a roll, not a release. The
+  // window pointerup / cancel handler above ends the steer.
+  useEffect(() => {
+    const move = (e: PointerEvent) => {
+      if (e.buttons === 0 || !dpadPointersRef.current.has(e.pointerId)) return;
+      const prev = pointerSourcesRef.current.get(e.pointerId) ?? new Set<PadSource>();
+      setPointerSources(e.pointerId, dpadSourcesAt(e.clientX, e.clientY, prev));
+    };
+    window.addEventListener("pointermove", move);
+    return () => window.removeEventListener("pointermove", move);
+    // dpadSourcesAt reads only refs, so the first render's copy
+    // stays valid for the life of the listener.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [setPointerSources]);
+  const dpadProps = {
+    onPointerDown: (e: React.PointerEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      if (stageBgmWaitRef.current) return;
+      releaseCapture(e);
+      sfxRef.current?.unlock();
+      dpadPointersRef.current.add(e.pointerId);
+      setPointerSources(e.pointerId, dpadSourcesAt(e.clientX, e.clientY, new Set()));
+    },
+    onPointerEnter: (e: React.PointerEvent<HTMLDivElement>) => {
+      // A finger that touched down just off the pad and slides
+      // in starts steering; one already steering is followed by
+      // the window move handler and must not reset its prev set
+      // (that would lose the diagonal hysteresis mid-roll).
+      if (e.buttons === 0 || stageBgmWaitRef.current) return;
+      if (dpadPointersRef.current.has(e.pointerId)) return;
+      sfxRef.current?.unlock();
+      dpadPointersRef.current.add(e.pointerId);
+      setPointerSources(e.pointerId, dpadSourcesAt(e.clientX, e.clientY, new Set()));
+    },
+    onPointerUp: (e: React.PointerEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      dpadPointersRef.current.delete(e.pointerId);
+      setPointerSources(e.pointerId, new Set());
+    },
+    onPointerCancel: (e: React.PointerEvent<HTMLDivElement>) => {
+      dpadPointersRef.current.delete(e.pointerId);
+      setPointerSources(e.pointerId, new Set());
+    },
+    onContextMenu: (e: React.MouseEvent) => e.preventDefault(),
+  };
+  // Z / X buttons: the circles sit ~2px apart so one thumb can
+  // bridge both — jump (Z) while holding attack (X) for airborne
+  // combos, with the other thumb on the D-pad. A single touch
+  // point only ever targets one element, so which of jump / attack
+  // it holds is decided geometrically: the point counts for a
+  // button while it is within that circle plus a small tolerance.
+  // Centred in the gap (or rolled partway from one button toward
+  // the other) it is inside both tolerances and holds both;
+  // centred on one button it is far outside the other's, so plain
+  // single presses stay single. The invisible halo in theme.css
+  // (.zx-btn-jump::after) makes gap / roll touches land on a button
+  // at all, and move events re-decide as the thumb rolls.
+  const zxPointersRef = useRef(new Set<number>());
+  const zxSourcesAt = (e: React.PointerEvent<HTMLButtonElement>): Set<PadSource> => {
+    const cluster = e.currentTarget.closest(".zx-cluster");
+    const out = new Set<PadSource>();
+    if (!cluster) return out;
+    const hit = (selector: string, source: PadSource) => {
+      const el = cluster.querySelector(selector);
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const radius = rect.width / 2;
+      const tolerance = Math.min(12, Math.max(8, radius * 0.3));
+      const dist = Math.hypot(
+        e.clientX - (rect.left + radius),
+        e.clientY - (rect.top + rect.height / 2),
+      );
+      if (dist <= radius + tolerance) out.add(source);
+    };
+    hit(".zx-btn-jump", "jump");
+    hit(".zx-btn-attack", "attack");
+    return out;
+  };
+  const zxButtonProps = () => ({
     onPointerDown: (e: React.PointerEvent<HTMLButtonElement>) => {
       e.preventDefault();
       if (stageBgmWaitRef.current) return;
-      e.currentTarget.setPointerCapture(e.pointerId);
+      releaseCapture(e);
       sfxRef.current?.unlock();
-      onDown();
+      zxPointersRef.current.add(e.pointerId);
+      setPointerSources(e.pointerId, zxSourcesAt(e));
+    },
+    onPointerEnter: (e: React.PointerEvent<HTMLButtonElement>) => {
+      if (e.buttons === 0 || stageBgmWaitRef.current) return;
+      sfxRef.current?.unlock();
+      zxPointersRef.current.add(e.pointerId);
+      setPointerSources(e.pointerId, zxSourcesAt(e));
+    },
+    onPointerMove: (e: React.PointerEvent<HTMLButtonElement>) => {
+      if (e.buttons === 0 || !zxPointersRef.current.has(e.pointerId)) return;
+      setPointerSources(e.pointerId, zxSourcesAt(e));
+    },
+    onPointerLeave: (e: React.PointerEvent<HTMLButtonElement>) => {
+      if (e.buttons === 0) return;
+      // Rolling onto the sibling button (or its halo): its
+      // enter / move re-decides the sources, so don't release
+      // jump / attack in between and cut the jump or combo.
+      const next = e.relatedTarget as Element | null;
+      if (next?.closest?.(".zx-cluster")) return;
+      zxPointersRef.current.delete(e.pointerId);
+      setPointerSources(e.pointerId, new Set());
     },
     onPointerUp: (e: React.PointerEvent<HTMLButtonElement>) => {
       e.preventDefault();
-      onUp?.();
+      zxPointersRef.current.delete(e.pointerId);
+      setPointerSources(e.pointerId, new Set());
     },
-    onPointerCancel: () => onUp?.(),
+    onPointerCancel: (e: React.PointerEvent<HTMLButtonElement>) => {
+      zxPointersRef.current.delete(e.pointerId);
+      setPointerSources(e.pointerId, new Set());
+    },
+    onContextMenu: (e: React.MouseEvent) => e.preventDefault(),
+  });
+  // Keyboard activation of a pad arm / button (Enter / Space while
+  // focused): a short pulse, since there is no hold to track.
+  const padKeyPulse = (source: PadSource) => (e: React.MouseEvent) => {
+    if (e.detail !== 0) return; // real pointer taps already handled
+    sfxRef.current?.unlock();
+    pressSource(source, "pad-key");
+    window.setTimeout(() => releaseSource(source, "pad-key"), 180);
+  };
+  // C / V round buttons fire on pointer-down (a second finger can
+  // hit them while the first holds movement / attack); the click
+  // handler only covers keyboard activation (detail 0), so a tap
+  // never cycles / toggles twice.
+  const cvProps = (kind: "c" | "v", action: () => void) => ({
+    onPointerDown: (e: React.PointerEvent<HTMLButtonElement>) => {
+      e.preventDefault();
+      setPressedCv(kind);
+      action();
+    },
+    onPointerUp: () => setPressedCv(null),
+    onPointerLeave: () => setPressedCv(null),
+    onPointerCancel: () => setPressedCv(null),
+    onClick: (e: React.MouseEvent) => { if (e.detail === 0) action(); },
     onContextMenu: (e: React.MouseEvent) => e.preventDefault(),
   });
 
@@ -763,7 +1292,7 @@ export function App() {
   const unlockedStages = new Set<PresetStageId>(records?.unlockedStages ?? ["stage1"]);
   const playing = phase === "playing";
   const currentLabel = current.kind === "preset"
-    ? presetStage(current.stageId).name
+    ? effectiveStage(current.stageId).name
     : `${current.testPlay ? "テストプレイ: " : ""}${current.name}`;
   const nextStageId: PresetStageId | null =
     current.kind === "preset"
@@ -838,7 +1367,7 @@ export function App() {
           )}
           {phase !== "title" && (
             <span
-              aria-label={`小判 ${hud.koban}枚、武器強化レベル${hud.powerLevel}${hud.powerNext !== null ? `、次の強化まであと${hud.powerNext - hud.koban}枚` : "、最大レベル"}`}
+              aria-label={`小判 ${hud.koban}枚、武器強化レベル${hud.powerLevel}、刀の型は${katanaFormNames(hud.powerLevel).join("、")}、槍の型は${spearFormNames(hud.powerLevel).join("、")}${hud.powerNext !== null ? `、次の強化まであと${hud.powerNext - hud.koban}枚` : "、最大レベル"}`}
               className="shrink-0 rounded-lg bg-[#4a3808]/80 px-1.5 py-1 text-[11px] font-bold tabular-nums text-[#ffd75e] ring-1 ring-[#ffd75e]/40 sm:px-2.5 sm:text-sm">
               小判{hud.koban}
               <span className="ml-1 text-[#ffe9a8]">Lv{hud.powerLevel}</span>
@@ -862,7 +1391,7 @@ export function App() {
           )}
           {hud.combo > 0 && playing && (
             <span className="hidden rounded-lg bg-[#c0392b] px-2.5 py-1 text-xs font-bold min-[560px]:block sm:text-sm">
-              {COMBO_LABEL[hud.weapon][hud.combo] ?? ""}
+              {comboLabel(hud)}
             </span>
           )}
           {phase !== "title" && (
@@ -902,12 +1431,17 @@ export function App() {
         </div>
       </div>
 
-      {/* Weapon radio bar: just above the controller, in the bottom black
-          band (bottom-centre overlay in short landscape). Interval gauges
+      {/* Weapon selector, portrait phones only: its own row directly
+          under the stage, above the controller (its pre-top-band
+          home), so it never sits over the boss HP bar drawn at the
+          canvas top. On wide screens (>=640px) and in short
+          landscape this row hides and the copy inside the C / V bar
+          shows instead, left of the C button (see theme.css) —
+          exactly one of the two is ever visible. Interval gauges
           live on the gun / bomb icons themselves. */}
       {playing && (
-        <div className="weapon-bar">
-          <WeaponSelect hud={hud} onSelect={selectWeapon} />
+        <div className="weapon-under-bar">
+          <WeaponSelect hud={hud} onSelect={selectWeapon} compact />
           <span aria-live="polite"
             className="hidden w-24 text-xs font-bold text-[#ffd75e] min-[520px]:block">
             {hud.cooldownReady[hud.weapon] < 1
@@ -917,33 +1451,50 @@ export function App() {
         </div>
       )}
 
-      {/* Touch controls directly under the weapon bar (side margins in
-          short landscape). The stage + weapon bar + controls form one
+      {/* Touch controls directly under the stage (side margins in
+          short landscape). The stage + controls form one
           block centred in the black letterbox, so the buttons sit well
           above the phone's bottom system bar; see theme.css. */}
       <div className="game-controls">
         {playing && !paused ? (
           <>
-            {/* Wide gap between ◀ and ▶ so a thumb can't hit both. */}
-            <div className="move-cluster flex gap-6 sm:gap-7">
-              <button
-                type="button" aria-label="左へ移動"
-                className="touch-btn flex touch-none select-none h-[4.5rem] w-[4.5rem] items-center justify-center rounded-full bg-[#1e3a5f] text-2xl text-white ring-2 ring-white/40 active:bg-[#2a4d7d] sm:h-20 sm:w-20"
-                {...holdProps(
-                  () => gameRef.current?.setMove(-1),
-                  () => gameRef.current?.setMove(0),
-                )}
+            {/* D-pad: one pointer surface with 8-way sectors, so
+                sliding left -> left-up runs and jumps without
+                lifting the thumb. Up jumps (same as Z / ↑ key);
+                Down drops through one-way floors / fast-falls. */}
+            <div
+              ref={dpadRef}
+              role="group"
+              aria-label="十字キー（上はジャンプ、下は足場から降りる・空中で速く落ちる）"
+              className="dpad grid shrink-0 touch-none select-none"
+              {...dpadProps}
+            >
+              <span aria-hidden="true" />
+              <button type="button" aria-label="十字キー 上（ジャンプ）"
+                onClick={padKeyPulse("up")}
+                className={`dpad-btn flex items-center justify-center rounded-t-xl text-xl ring-1 ring-white/25 ${pressedPad.has("up") ? "bg-[#3d5a80] text-white" : "bg-[#23232e] text-white/75"}`}
+              >▲</button>
+              <span aria-hidden="true" />
+              <button type="button" aria-label="十字キー 左（左へ移動）"
+                onClick={padKeyPulse("left")}
+                className={`dpad-btn flex items-center justify-center rounded-l-xl text-xl ring-1 ring-white/25 ${pressedPad.has("left") ? "bg-[#3d5a80] text-white" : "bg-[#23232e] text-white/75"}`}
               >◀</button>
-              <button
-                type="button" aria-label="右へ移動"
-                className="touch-btn flex touch-none select-none h-[4.5rem] w-[4.5rem] items-center justify-center rounded-full bg-[#1e3a5f] text-2xl text-white ring-2 ring-white/40 active:bg-[#2a4d7d] sm:h-20 sm:w-20"
-                {...holdProps(
-                  () => gameRef.current?.setMove(1),
-                  () => gameRef.current?.setMove(0),
-                )}
+              <span aria-hidden="true"
+                className="dpad-btn flex items-center justify-center bg-[#23232e] ring-1 ring-white/25">
+                <span className="block h-3.5 w-3.5 rounded-full bg-black/50 ring-1 ring-white/15" />
+              </span>
+              <button type="button" aria-label="十字キー 右（右へ移動）"
+                onClick={padKeyPulse("right")}
+                className={`dpad-btn flex items-center justify-center rounded-r-xl text-xl ring-1 ring-white/25 ${pressedPad.has("right") ? "bg-[#3d5a80] text-white" : "bg-[#23232e] text-white/75"}`}
               >▶</button>
+              <span aria-hidden="true" />
+              <button type="button" aria-label="十字キー 下（足場から降りる・空中で速く落ちる）"
+                onClick={padKeyPulse("down")}
+                className={`dpad-btn flex items-center justify-center rounded-b-xl text-xl ring-1 ring-white/25 ${pressedPad.has("down") ? "bg-[#3d5a80] text-white" : "bg-[#23232e] text-white/75"}`}
+              >▼</button>
+              <span aria-hidden="true" />
             </div>
-            <div className="controls-center hidden flex-col items-center gap-1.5 min-[620px]:flex">
+            <div className="controls-center controls-mid hidden flex-col items-center gap-1.5 min-[620px]:flex">
               <div className="flex gap-2">
                 <button type="button" onClick={togglePause} aria-label="一時停止"
                   className="rounded-lg bg-white/10 px-3.5 py-2 text-xs font-bold ring-1 ring-white/25 active:scale-95">
@@ -961,28 +1512,38 @@ export function App() {
                 )}
               </div>
               <span className="hidden text-[11px] text-white/50 lg:block">
-                ←→/AD 移動 ・ Space/Z ジャンプ ・ X/J 攻撃 ・ C/Tab・1〜4 武器切替 ・ P 一時停止
+                ←→ 移動 ・ ↑ ジャンプ ・ ↓ 足場降下/速落下 ・ X 攻撃（長押しで連続） ・ Z ジャンプ ・ C 武器切替 ・ V 一時停止
               </span>
             </div>
-            <div className="flex items-end gap-2.5 sm:gap-3">
+            {/* Z (jump, larger) on the right with X (attack) at
+                its upper-left, near-touching so one thumb can
+                bridge both (jump + held attack = airborne combo
+                while the other thumb steers); the midpoint
+                between their centres is level with the D-pad
+                right arm's centre. Both named after the keyboard
+                keys that do the same thing; placement is in
+                theme.css (.zx-cluster), the bridging input in
+                zxSourcesAt above. C / V sit below, C's left edge
+                aligned with the D-pad's right edge. */}
+            <div className="zx-cluster">
               <button
-                type="button" aria-label={`${WEAPON_LABEL[hud.weapon]}で攻撃`}
-                className="touch-btn flex touch-none select-none h-[4.5rem] w-[4.5rem] flex-col items-center justify-center rounded-full bg-[#c0392b] text-white ring-2 ring-white/40 active:bg-[#d64536] sm:h-20 sm:w-20"
-                {...holdProps(() => gameRef.current?.pressAttack())}
+                type="button" aria-label="Zボタン ジャンプ（キーボードのZキーでも可）"
+                className={`zx-btn-jump flex touch-none select-none flex-col items-center justify-center rounded-full text-white ring-2 ring-white/40 ${pressedPad.has("jump") ? "bg-[#3f9e63]" : "bg-[#2e6b46]"}`}
+                {...zxButtonProps()}
+                onClick={padKeyPulse("jump")}
               >
-                <span className="text-xl font-bold leading-none">{ATTACK_GLYPH[hud.weapon]}</span>
-                <span className="text-[10px] leading-tight">{WEAPON_LABEL[hud.weapon]}</span>
+                <span className="text-2xl font-black leading-none">Z</span>
+                <span className="text-[10px] leading-tight">跳・ジャンプ</span>
               </button>
               <button
-                type="button" aria-label="ジャンプ"
-                className="touch-btn-lg flex touch-none select-none h-20 w-20 flex-col items-center justify-center rounded-full bg-[#2e6b46] text-white ring-2 ring-white/40 active:bg-[#38855a] sm:h-[5.5rem] sm:w-[5.5rem]"
-                {...holdProps(
-                  () => gameRef.current?.pressJump(),
-                  () => gameRef.current?.releaseJump(),
-                )}
+                type="button"
+                aria-label={`Xボタン ${WEAPON_LABEL[hud.weapon]}で攻撃（長押しで連続攻撃、キーボードのXキーでも可）`}
+                className={`zx-btn-attack flex touch-none select-none flex-col items-center justify-center rounded-full text-white ring-2 ring-white/40 ${pressedPad.has("attack") ? "bg-[#e05244]" : "bg-[#c0392b]"}`}
+                {...zxButtonProps()}
+                onClick={padKeyPulse("attack")}
               >
-                <span className="text-xl font-bold leading-none">跳</span>
-                <span className="text-[10px] leading-tight">ジャンプ</span>
+                <span className="text-2xl font-black leading-none">X</span>
+                <span className="text-[10px] leading-tight">{ATTACK_GLYPH[hud.weapon]}・{WEAPON_LABEL[hud.weapon]}</span>
               </button>
             </div>
           </>
@@ -997,11 +1558,50 @@ export function App() {
               )}
             </span>
             <span className="controls-center hidden text-[11px] text-white/50 lg:block">
-              ←→/AD 移動 ・ Space/Z ジャンプ ・ X/J 攻撃 ・ C/Tab 武器切替（刀・槍・鉄砲・爆弾）
+              ←→ 移動 ・ ↑ ジャンプ ・ ↓ 足場降下/速落下 ・ X 攻撃（長押しで連続） ・ Z ジャンプ ・ C 武器切替（刀・槍・鉄砲・爆弾） ・ V 一時停止
             </span>
           </>
         )}
       </div>
+
+      {/* Small round C / V buttons at the bottom of the
+          controller block, clear of the phone's bottom system
+          bar: C cycles weapons （刀->槍->鉄砲->爆弾）, V pauses /
+          resumes, matching the keyboard C / V keys. On portrait
+          phones C's left edge aligns with the D-pad's right edge
+          and the weapon selector sits under the stage instead;
+          on wide screens (>=640px) and in short landscape the
+          weapon selector moves into this band, left of C, with
+          C / V shifted right to make room — clear of the D-pad,
+          Z / X and the boss HP bar at the canvas top. The band
+          stays above the pause overlay so V can resume from it. */}
+      {playing && (
+        <div className="cv-bar">
+          <div className="cv-weapon">
+            <WeaponSelect hud={hud} onSelect={selectWeapon} compact />
+          </div>
+          <button
+            type="button"
+            aria-label={`Cボタン 武器切替（現在：${WEAPON_LABEL[hud.weapon]}、押すたびに刀・槍・鉄砲・爆弾の順に切り替え、キーボードのCキーでも可）`}
+            data-pressed={pressedCv === "c"}
+            className="cv-btn"
+            {...cvProps("c", cycleWeaponSelect)}
+          >
+            <span aria-hidden="true" className="cv-letter">C</span>
+            <span aria-hidden="true" className="cv-caption">武器</span>
+          </button>
+          <button
+            type="button"
+            aria-label={paused ? "Vボタン 再開（キーボードのVキーでも可）" : "Vボタン 一時停止（キーボードのVキーでも可）"}
+            data-pressed={pressedCv === "v"}
+            className="cv-btn"
+            {...cvProps("v", togglePause)}
+          >
+            <span aria-hidden="true" className="cv-letter">V</span>
+            <span aria-hidden="true" className="cv-caption">{paused ? "再開" : "停止"}</span>
+          </button>
+        </div>
+      )}
 
       {/* Bottom black band below the controls: takes the same share of
           the leftover height as the band above the stage, which is what
@@ -1052,7 +1652,7 @@ export function App() {
 
       {/* Title screen: illustration + 「開始」 only. Pressing 開始 starts
           the BGM and reveals stage select below. */}
-      {phase === "title" && titleScreen && !editorVisible && (
+      {phase === "title" && titleScreen && !editorVisible && !adminVisible && (
         <div className="fixed inset-0 z-10 overflow-hidden bg-black">
           {/* Two illustrations, picked by orientation via <picture> so
               only the one shown is downloaded: a dedicated portrait
@@ -1069,7 +1669,6 @@ export function App() {
               alt="満月と城を背に、主人公が大名と対峙し、半蔵と陣笠の足軽たちが構えるイラスト"
               className="absolute inset-0 h-full w-full object-cover object-[45%_50%] landscape:object-[40%_50%]"
               draggable={false}
-              onError={(e) => { e.currentTarget.style.display = "none"; }}
             />
           </picture>
           {/* Darken top/bottom so the title and button stay readable
@@ -1082,7 +1681,7 @@ export function App() {
                 戦国横スクロール
               </h1>
               <p className="mt-3 text-sm font-semibold tracking-wider text-[#ffd75e] [text-shadow:0_1px_10px_rgba(0,0,0,0.95)] sm:text-base">
-                刀・槍・鉄砲・爆弾を使い分け、城下から天守閣へ
+                刀・槍・鉄砲・爆弾を使い分け、野戦から天守閣へ
               </p>
             </div>
             <div className="mb-12 flex flex-col items-center gap-3 sm:mb-14">
@@ -1102,7 +1701,7 @@ export function App() {
       )}
 
       {/* Stage select overlay */}
-      {phase === "title" && !titleScreen && !editorVisible && (
+      {phase === "title" && !titleScreen && !editorVisible && !adminVisible && (
         <div className="fixed inset-0 z-10 overflow-y-auto bg-gradient-to-b from-black/55 via-black/25 to-black/70">
           <div className="mx-auto flex min-h-full w-full max-w-2xl items-center p-3 pb-6 pt-4">
             <div className="w-full rounded-2xl bg-[#f5efe0]/97 p-4 text-[#2b2b2b] shadow-2xl sm:p-6">
@@ -1113,9 +1712,18 @@ export function App() {
                 ステージを選んで出陣。クリアすると次のステージが開放されます
               </p>
               <p className="mx-auto mt-2 w-fit rounded-full bg-[#4a3808]/90 px-3.5 py-1 text-center text-xs font-bold tabular-nums text-[#ffd75e] ring-1 ring-[#ffd75e]/40 sm:text-sm"
-                aria-label={`所持小判 ${walletKoban}枚、武器強化レベル${powerLevelFor(walletKoban)}`}>
+                aria-label={`所持小判 ${walletKoban}枚、武器強化レベル${powerLevelFor(walletKoban)}、刀の型は${katanaFormNames(powerLevelFor(walletKoban)).join("、")}、槍の型は${spearFormNames(powerLevelFor(walletKoban)).join("、")}`}>
                 所持小判 {walletKoban}枚 ・ 武器強化 Lv{powerLevelFor(walletKoban)}
                 <span className="ml-1.5 font-semibold text-white/70">ステージを跨いで持ち越し</span>
+              </p>
+              <p className="mt-1.5 text-center text-[11px] font-semibold text-[#6b5d43] sm:text-xs">
+                刀 Lv{powerLevelFor(walletKoban)}：{katanaFormNames(powerLevelFor(walletKoban)).join("→")}
+                {powerLevelFor(walletKoban) >= KATANA_REFLECT_LEVEL
+                  ? "（弓・手裏剣をはじき返し可）"
+                  : "（弓・手裏剣は斬り落としのみ、Lv2ではじき返し解禁）"}
+                <br />
+                槍 Lv{powerLevelFor(walletKoban)}：{spearFormNames(powerLevelFor(walletKoban)).join("→")}
+                （弓・手裏剣は斬り落としのみ）
               </p>
               {state.isError && (
                 <p className="mt-2 rounded-lg bg-[#fdecea] px-3 py-2 text-center text-xs font-bold text-[#a93226]" aria-live="polite">
@@ -1147,7 +1755,7 @@ export function App() {
 
               {/* Preset stages */}
               <div className="mt-4 grid gap-2.5 sm:grid-cols-2">
-                {PRESET_STAGES.map((stage, i) => {
+                {effectiveStages.map((stage, i) => {
                   const stageId = STAGE_IDS[i]!;
                   const locked = !unlockedStages.has(stageId);
                   const rec = records?.stages[stageId];
@@ -1181,8 +1789,9 @@ export function App() {
                           : stage.subtitle}
                       </span>
                       <span className="mt-1.5 block text-[11px] font-semibold text-[#6b5d43]">
-                        敵{stage.spawns.length}体{stage.boss ? `＋${stage.boss.name}` : ""}
+                        種別：{stage.kindLabel ?? THEME_LABEL[stage.theme]}・敵{stage.spawns.length}体{stage.boss ? `＋${stage.boss.name}` : ""}
                         {stage.goalKind === "gate" ? "・全敵撃破で門が開く" : ""}
+                        {__SENGOKU_ADMIN__ && draftStageIds.has(stageId) ? "・編集反映中" : ""}
                         {rec && rec.clearCount > 0 && (
                           <>　ベスト {rec.bestTimeMs !== null ? fmtTime(rec.bestTimeMs) : "—"}
                             ・最大撃破{rec.bestKills}体・クリア{rec.clearCount}回</>
@@ -1211,7 +1820,7 @@ export function App() {
                 <ul className="mt-2 space-y-2">
                   {customStages.data!.stages.map((row) => {
                     const enemies = Object.values(row.cells.enemy).filter((k) =>
-                      ["ashigaru", "spear", "bow", "gun", "ninja", "kite"].includes(k)).length;
+                      (ENEMY_CELL_KINDS as string[]).includes(k)).length;
                     return (
                       <li key={row.id}
                         className="flex flex-wrap items-center gap-2 rounded-xl bg-white/70 px-3 py-2.5 ring-1 ring-[#d8c9a3]">
@@ -1269,26 +1878,55 @@ export function App() {
                 </ul>
               )}
 
+              {/* Admin editor: edit preset stages / boss numbers.
+                  Saving reflects into the main game immediately
+                  (the saved draft becomes the played stage);
+                  discarding a draft restores the shipped layout.
+                  __SENGOKU_ADMIN__ is false in the GitHub Pages build, so
+                  this entry (and the admin code) is eliminated there;
+                  preset-stage editing is a Space / local-admin-build
+                  feature. The custom map editor above stays. */}
+              {__SENGOKU_ADMIN__ && (
+              <div className="mt-5 flex flex-wrap items-center gap-2 rounded-xl bg-[#1e3a5f]/8 px-3.5 py-3 ring-1 ring-[#1e3a5f]/20">
+                <div className="min-w-0 flex-1">
+                  <h2 className="font-serif text-base font-bold text-[#1e3a5f]">
+                    既存ステージ編集
+                  </h2>
+                  <p className="mt-0.5 text-[11px] leading-relaxed text-[#6b5d43]">
+                    ステージ1〜5の配置とボス（半蔵・大名）の数値を編集できます。
+                    保存するとそのまま本編に反映されます。下書きを破棄すると元の本編配置に戻ります。
+                  </p>
+                </div>
+                <button type="button" onClick={openAdmin}
+                  aria-label="既存ステージ編集を開く"
+                  className="rounded-lg bg-[#1e3a5f] px-4 py-2 text-sm font-bold text-white shadow active:scale-95">
+                  管理画面を開く
+                </button>
+              </div>
+              )}
+
               <div className="mt-4 grid grid-cols-2 gap-x-4 gap-y-1 text-xs leading-relaxed sm:text-sm">
-                <p><b>移動</b> ←→ / A・D（画面ボタン）</p>
-                <p><b>ジャンプ</b> Space / Z（長押しで高く）</p>
-                <p><b>攻撃</b> X / J（武器ごとに変化）</p>
-                <p><b>武器切替</b> C / Tab（1〜4で直接選択、スマホはコントローラ上の武器アイコン）</p>
-                <p><b>一時停止</b> P / Esc</p>
+                <p><b>移動</b> ←→（スマホは十字キー左右。斜め入力・スライド入力可。A・Dキーも可）</p>
+                <p><b>ジャンプ</b> Z / ↑（スマホはZボタンか十字キー上。長押しで高く。Space・Wキーも可）</p>
+                <p><b>下</b> ↓（スマホは十字キー下。足場・屋根・動く床の上で押すと降り、空中で押さえると速く落ちます。Sキーも可）</p>
+                <p><b>攻撃</b> X（長押しで連続攻撃、スマホはXボタン長押し。Jキーも可）</p>
+                <p><b>武器切替</b> C（押すたび刀→槍→鉄砲→爆弾と順に切替。スマホはCボタン、武器アイコンでも直接選択可。1〜4・Shift・Tabキーも可）</p>
+                <p><b>一時停止</b> V（スマホはVボタン。再開もVボタンで可。Enter・P・Escキーも可）</p>
               </div>
               <details className="mt-3 text-xs text-[#6b5d43] sm:text-sm" open>
                 <summary className="cursor-pointer font-semibold text-[#1e3a5f]">武器の使い分け</summary>
                 <div className="mt-1.5 grid grid-cols-1 gap-x-4 gap-y-1 leading-relaxed min-[480px]:grid-cols-2">
-                  <p><b className="text-[#24406b]">刀</b> 連打で3段コンボ。矢と手裏剣を斬り落とせる</p>
-                  <p><b className="text-[#2f5d3a]">槍</b> 突き→薙ぎ払いの2段。リーチが長く威力2、斬り落としも可</p>
-                  <p><b className="text-[#7a3324]">鉄砲</b> 威力4の高速弾。発砲後は装填1.6秒（移動・切替は可）</p>
-                  <p><b className="text-[#6d4a26]">爆弾</b> 放物線で投げて範囲威力5。クールダウン2.2秒、自分は無傷</p>
+                  <p><b className="text-[#24406b]">刀</b> 型は強化で伸びます。Lv0：振り下ろし→振り上げ→突き。Lv1：＋切り上げ（小ジャンプ）。Lv2：＋切りおろし（急降下して前方に剣撃波）、弓と手裏剣のはじき返し解禁（威力2、ボスにも命中。Lv0〜1は斬り落としのみ）。Lv3：＋居合（前方へ約205pxダッシュしながら威力3、ダッシュ中のみ無敵）。攻撃ボタンを押し続けると型を最初から繰り返します</p>
+                  <p><b className="text-[#2f5d3a]">槍</b> 型は強化で伸びます。Lv0〜1：突き→薙ぎ払い（各威力2）。Lv2：三連突き（威力1・1・2の速い3連突き）→薙ぎ払い。Lv3：＋突進（槍を3回振り回しながら前方へ約270px突進し、前後両方向に威力3、突進中のみ無敵）。リーチが長く、弓と手裏剣は全Lvで斬り落としのみ（はじき返しはなし。突進中は後ろから来た矢・手裏剣も斬り落とせます）。薙ぎ払いは頭上高くまで届くので、足場や坂の上の敵にも当たります。長押しで型を最初から繰り返します</p>
+                  <p><b className="text-[#7a3324]">鉄砲</b> 威力4の高速弾。発砲後は装填1.6秒（移動・切替は可）。長押しで装填が終わるたびに撃ち続けます</p>
+                  <p><b className="text-[#6d4a26]">爆弾</b> 放物線で投げて範囲威力5。クールダウン2.2秒、自分は無傷。長押しで準備が終わるたびに投げ続けます。強化はLv1で爆風範囲が広がり、Lv2で同じ爆弾が二度爆発し、Lv3で2個同時投擲になる（爆弾自体も大きくなる）</p>
                 </div>
                 <p className="mt-1.5 leading-relaxed">
+                  攻撃の長押し中も方向キーは有効です。斬撃中は向きが固定されますが、次の技（型の繰り返しの最初も含む）で押している方向を向き直します。方向を押さなければ今の向きのまま繰り返します。地上では斬撃の踏み込みで少しずつ前進し、空中では方向で軌道を調整できます。武器を切り替えると、押し続けていれば新しい武器の攻撃がそのまま始まります。
                   弾薬は無限。切替は空中でも即時で、カスタムステージでも全武器が使えます。
                   ステージ5の大名は、槍で間合いを取り、鉄砲と爆弾で削り、刀で斬り込むのが有効です。
                   ステージ3のからくり屋敷は、全ての敵を倒すまでゴール門が開きません。倒し残したら引き返して探しましょう。
-                  他のステージのゴールも同じ黄色く光る門で、入ればクリアです。
+                  野戦と竹林のゴールは地面が黄色く光る場所で、踏み込めばクリアです。他のステージは黄色く光る門で、入ればクリアです。
                 </p>
                 <p className="mt-1.5 leading-relaxed">
                   <b className="text-[#8a5f30]">木箱</b>は刀・槍・鉄砲・爆弾のどれでも壊せます（壊したら復活しません。ステージをやり直すと元に戻ります。足場の箱を壊しても、地面ルートやジャンプで進めるので詰みません）。
@@ -1296,7 +1934,7 @@ export function App() {
                 </p>
                 <p className="mt-1.5 leading-relaxed">
                   <b className="text-[#b8860b]">小判</b>を集めると全武器が強化されます（8枚でLv1、18枚でLv2、30枚でLv3）。
-                  刀はコンボが4→5→6段に、槍はリーチが伸び、鉄砲は装填が速くなって散弾に、爆弾は一度に投げる数が増えます。
+                  刀は型が3段→4段→5段→6段に伸び（Lv1で切り上げ、Lv2で切りおろし＋はじき返し、Lv3で居合）、斬撃も速くなり（各段の動作時間がLv0で6%・Lv1で14%・Lv2で22%・Lv3で30%短縮、3段目の突きはリーチ138→150→162→174に伸びます）、槍はリーチが1段ごとに22px伸び（突き152→218、薙ぎ払い146→212）、型も2段→4段→5段に伸びます（Lv2で三連突き、Lv3で前後両方向に当たる回転突進）。鉄砲は装填が速くなって散弾に、爆弾はLv1で爆風範囲118→150、Lv2で二重爆発（威力5の0.4秒後に威力3）、Lv3で2個同時投擲（範囲と二重爆発を引き継ぎ）になり、見た目も大きくなります。
                   所持小判はステージを跨いで持ち越され、アプリを閉じても残ります。ダメージを受けても減りませんが、ゲームオーバーになると半分（切り捨て）になります。
                 </p>
                 <p className="mt-1.5 leading-relaxed">
@@ -1304,24 +1942,28 @@ export function App() {
                 </p>
                 <p className="mt-1.5 leading-relaxed">
                   赤い×印の<b className="text-[#c0392b]">罠木箱</b>は攻撃が当たると導火線に火がつき、約0.9秒後に爆発します（自分も敵も巻き込み、近くの罠木箱にも誘爆。爆発した罠木箱も復活しません）。
-                  天井から吊られた<b className="text-[#5a6068]">落下とげ</b>は真下に来ると震えて落ちてきます。刺さった後は鎖でゆっくり引き上げられ、また落ちてきます（引き上げ中は当たってもダメージなし）。地面・壁・天井の<b className="text-[#5a6068]">出現棘</b>は一定間隔で飛び出すので、予兆を見てタイミングを計りましょう。
+                  天井から吊られた<b className="text-[#5a6068]">落下とげ</b>は真下に来ると震えて落ちてきます（床の影はありません。鎖は落ちる間も表示されます）。刺さった後は鎖でゆっくり引き上げられ、また落ちてきます（引き上げ中は当たってもダメージなし）。地面・壁・天井の<b className="text-[#5a6068]">出現棘</b>は長さ3マス分も飛び出すので、予兆（赤く光る台座）を見てタイミングを計りましょう。マップエディタでは棘ごとに長さと周期を変えられます。
                 </p>
               </details>
               <details className="mt-3 text-xs text-[#6b5d43] sm:text-sm">
                 <summary className="cursor-pointer font-semibold text-[#1e3a5f]">敵の攻略メモ</summary>
                 <div className="mt-1.5 grid grid-cols-1 gap-x-4 gap-y-1 leading-relaxed min-[480px]:grid-cols-2">
                   <p><b className="text-[#24406b]">槍足軽</b> 長い突き。懐に飛び込んで斬る</p>
-                  <p><b className="text-[#2f5d3a]">弓足軽</b> 放物線の矢。刀で斬り落とせる</p>
+                  <p><b className="text-[#6e3b2a]">上位刀足軽</b> 地味な鉄兜と鎧の上位兵。斬撃のあと間髪入れず二連斬りが来るので、1回目をかわしても油断しない。攻撃を当てれば連撃は止まる</p>
+                  <p><b className="text-[#1f3a5f]">上位槍足軽</b> 鉄兜と鎧、背中の大きな差物（旗）が目印の上位兵。突きのあと前後どちらにも届く薙ぎが来る。懐に飛び込んだだけでは安全ではない</p>
+                  <p><b className="text-[#234d33]">上位弓足軽</b> 鉄兜と鎧の上位兵。矢を2連射し、2本目は動き直した位置を狙ってくる</p>
+                  <p><b className="text-[#6d4a26]">上位兵共通</b> 通常兵より体力が高く予兆が短い（威力は同じ1）。各ステージ後半に登場し、倒すと小判を必ず落とす</p>
+                  <p><b className="text-[#2f5d3a]">弓足軽</b> 放物線の矢。刀Lv2以降ではじき返して当て返せる（刀Lv0〜1と槍は斬り落としのみ）</p>
                   <p><b className="text-[#7a3324]">鉄砲足軽</b> 赤い照準線が出たら跳ぶ・隠れる</p>
-                  <p><b className="text-[#232946]">忍者</b> 手裏剣＋後方跳躍。追い詰めて斬る</p>
+                  <p><b className="text-[#232946]">忍者</b> 手裏剣＋後方跳躍。追い詰めて斬る（手裏剣は刀Lv2以降ではじき返し可、槍では斬り落としのみ）</p>
                   <p><b className="text-[#5b2a6e]">大名（ボス）</b> 連続斬り・突進斬り・矢の雨・足軽召喚。HP半分で凶暴化</p>
                   <p><b className="text-[#232946]">凧忍者</b> 凧で飛び、炎を落とす。床の炎は横に広がるので離れる。鉄砲・爆弾・ジャンプ斬りで撃墜</p>
                   <p><b className="text-[#7a3324]">半蔵（ボス）</b> 火遁の術（火球の雨）・鎖鎌（赤い線が予兆）・跳躍クナイ散布。HP半分で高速化</p>
-                  <p><b className="text-[#6d4a26]">からくり仕掛け</b> ひび割れた床は乗ると震えて落ちる（しばらくで復活）。歯車付きの床は往復して運んでくれる</p>
+                  <p><b className="text-[#6d4a26]">からくり仕掛け</b> ひび割れた床は乗ると震えて落ちる（一度落ちたら復活しない。ステージをやり直すと元に戻る）。歯車付きの床は往復して運んでくれる</p>
                 </div>
                 <p className="mt-1.5 leading-relaxed">
-                  「!」が攻撃の合図。矢と手裏剣は刀と槍で斬り落とせますが、鉄砲の弾は斬れません。大名の突進は赤い線、矢の雨は赤い落下マーカーが予兆です。
-                  水（堀）と穴に落ちると即死です。敵も水や穴に落とせば倒せますが、敵は自分から落ちないので、崖際や堀の岸で攻撃して押し出しましょう。逆茂木（とげ）はダメージのみで、跳ね返されて脱出できます。3段目の大斬りは威力2倍です。
+                  「!」が攻撃の合図。矢と手裏剣は刀Lv2以降ではじき返せます（向いている方向へ飛び、威力2で敵・ボスに命中。刀Lv0〜1と槍では斬り落とすだけです）。クナイは斬り落としのみ、鉄砲の弾ははじけません。大名の突進は赤い線、矢の雨は赤い落下マーカーが予兆です。
+                  水（堀）と穴に落ちると即死です。敵も水や穴に落とせば倒せますが、敵は自分から落ちないので、崖際や堀の岸で攻撃して押し出しましょう。逆茂木（とげ）はダメージのみで、跳ね返されて脱出できます。刀Lv2以降の切りおろしは着地と同時に前方へ剣撃波（威力2・射程360px）を放ちます。剣撃波は坂を登り下りしますが、壁・段差・樽・門に当たると消えます（木箱は壊して消え、罠木箱は点火して消えます）。屋根や一方通行足場の上ではその上を走り、下ではくぐって進み、水に触れると消えます。3段目の突きは威力2でリーチが長く、Lv3の居合は前方ダッシュで威力3（ダッシュ中のみ無敵、終わり際は無防備）です。
                 </p>
               </details>
               <div className="mx-auto mt-4 flex max-w-xs items-center gap-3">
@@ -1386,7 +2028,7 @@ export function App() {
             )}
             {nextStageId && (
               <p className="mt-2 text-sm font-bold text-[#2e6b46]">
-                {presetStage(nextStageId).name} が開放されました!
+                {effectiveStage(nextStageId).name} が開放されました!
               </p>
             )}
             <p className="mt-2 text-sm font-bold tabular-nums text-[#b8860b]">
@@ -1566,6 +2208,20 @@ export function App() {
               </p>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Admin editor (kept mounted while test-playing a draft so
+          edits survive). Eliminated from the GitHub Pages build. */}
+      {__SENGOKU_ADMIN__ && adminOpen && (
+        <div className={adminVisible ? "fixed inset-0 z-20" : "hidden"}>
+          <AdminEditor
+            onBack={() => {
+              setAdminVisible(false);
+              toTitle();
+            }}
+            onTestPlay={testPlayPresetDraft}
+          />
         </div>
       )}
 

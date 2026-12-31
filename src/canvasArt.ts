@@ -60,9 +60,134 @@ function poly(ctx: Ctx, pts: [number, number][], fill: string, stroke = true) {
 }
 
 // ---------------------------------------------------------------------------
+// Arrow — ONE design shared by every arrow the player sees: the bowman's
+// nocked arrow while drawing, the flying arrow (incl. batted-back and
+// arrow-rain), and the arrow stuck in terrain. Drawn along +x with the
+// origin at the projectile centre: steel head (鏃) tip at +26 with a
+// clear dark outline so the triangle reads at a glance, wooden shaft,
+// pink fletching tail at -35. `buried` is the stuck-in-terrain form: the
+// head is inside the ground / wood, so only shaft + fletching show, with
+// the binding ring at the entry point (local x = +13, the head's base).
+// ---------------------------------------------------------------------------
+export const ARROW_HEAD_BASE = 13;
+
+export function drawArrowCanvas(
+  ctx: Ctx,
+  opts: { flash?: boolean; buried?: boolean } = {},
+) {
+  const c = (normal: string) => (opts.flash ? "#ffffff" : normal);
+  // Fletching: two outlined pink vanes.
+  for (const s of [-1, 1]) {
+    ctx.beginPath();
+    ctx.moveTo(-24, 0);
+    ctx.lineTo(-35, s * 9);
+    ctx.lineTo(-18, s * 3.4);
+    ctx.closePath();
+    ctx.fillStyle = c("#e88bb0");
+    ctx.fill();
+    ctx.strokeStyle = OUTLINE;
+    ctx.lineWidth = 1.6;
+    ctx.lineJoin = "round";
+    ctx.stroke();
+    // Feather barbs
+    ctx.strokeStyle = opts.flash ? "#ffffff" : "rgba(160,60,105,0.65)";
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(-27, s * 2.2);
+    ctx.lineTo(-32.5, s * 6.4);
+    ctx.moveTo(-23, s * 1.6);
+    ctx.lineTo(-28, s * 5);
+    ctx.stroke();
+  }
+  // Shaft: dark under-stroke gives it an outline against sky and ground,
+  // then the wood colour and a thin highlight on top.
+  const shaftEnd = opts.buried ? ARROW_HEAD_BASE + 1 : 17;
+  limb(ctx, -27, 0, shaftEnd, 0, 6, OUTLINE);
+  limb(ctx, -27, 0, shaftEnd, 0, 3.6, c("#8a5f30"));
+  limb(ctx, -25, -0.9, shaftEnd - 2, -0.9, 1.2, c("#c49a5e"));
+  // Nock notch at the tail.
+  limb(ctx, -27.5, -2.4, -27.5, 2.4, 2, OUTLINE);
+  if (opts.buried) {
+    // Binding ring where the shaft enters the surface.
+    limb(ctx, ARROW_HEAD_BASE - 1.5, -3, ARROW_HEAD_BASE - 1.5, 3, 2.6,
+      c("#5d4023"));
+    return;
+  }
+  // Steel head （鏃）: triangle with a slightly concave base, wrapped in a
+  // bold outline, centre ridge for the forged look.
+  ctx.beginPath();
+  ctx.moveTo(26, 0);
+  ctx.lineTo(ARROW_HEAD_BASE, -6);
+  ctx.lineTo(16.5, 0);
+  ctx.lineTo(ARROW_HEAD_BASE, 6);
+  ctx.closePath();
+  ctx.fillStyle = c("#dfe7ee");
+  ctx.fill();
+  ctx.strokeStyle = OUTLINE;
+  ctx.lineWidth = 2;
+  ctx.lineJoin = "round";
+  ctx.stroke();
+  ctx.strokeStyle = opts.flash ? "#ffffff" : "#8d9aa8";
+  ctx.lineWidth = 1.4;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(16.5, 0);
+  ctx.lineTo(23.5, 0);
+  ctx.stroke();
+}
+
+// ---------------------------------------------------------------------------
+// Shuriken — ONE design shared by the ninja's held shuriken (patrol /
+// chase / throw windup) and the flying one (incl. batted back), scaled
+// by radius. A pale outer edge separates the steel from the ninja's
+// dark garb, and a bold dark outline traces every point so the star
+// silhouette reads against sky, terrain and clothing alike.
+// ---------------------------------------------------------------------------
+export function drawShurikenCanvas(
+  ctx: Ctx,
+  radius: number,
+  opts: { flash?: boolean } = {},
+) {
+  const inner = radius * 0.355;
+  const star = () => {
+    ctx.beginPath();
+    for (let i = 0; i < 4; i++) {
+      const a = (i / 4) * Math.PI * 2;
+      const a2 = a + Math.PI / 4;
+      const tx = Math.cos(a) * radius, ty = Math.sin(a) * radius;
+      if (i === 0) ctx.moveTo(tx, ty); else ctx.lineTo(tx, ty);
+      ctx.lineTo(Math.cos(a2) * inner, Math.sin(a2) * inner);
+    }
+    ctx.closePath();
+  };
+  const outlineW = Math.max(2.1, radius * 0.14);
+  ctx.lineJoin = "round";
+  // Pale separation edge under the steel (visible on dark clothing).
+  star();
+  ctx.strokeStyle = opts.flash ? "#ffffff" : "rgba(245,249,255,0.9)";
+  ctx.lineWidth = outlineW + 2.2;
+  ctx.stroke();
+  // Steel body + bold dark outline around the whole star.
+  star();
+  ctx.fillStyle = opts.flash ? "#ffffff" : "#cfd8e2";
+  ctx.fill();
+  ctx.strokeStyle = OUTLINE;
+  ctx.lineWidth = outlineW;
+  ctx.stroke();
+  // Centre hole, ringed so it stays visible at held size too.
+  ctx.beginPath();
+  ctx.arc(0, 0, Math.max(2.2, radius * 0.183), 0, Math.PI * 2);
+  ctx.fillStyle = OUTLINE;
+  ctx.fill();
+  ctx.strokeStyle = opts.flash ? "#ffffff" : "rgba(245,249,255,0.85)";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+}
+
+// ---------------------------------------------------------------------------
 // Background: sky, sun, clouds, mountain ridges, distant castle, petals.
 // ---------------------------------------------------------------------------
-export type BgTheme = "town" | "bamboo" | "castle" | "tenshu" | "karakuri";
+export type BgTheme = "field" | "town" | "bamboo" | "castle" | "tenshu" | "karakuri";
 
 export function drawCanvasBackground(
   ctx: Ctx, camX: number, viewW: number, viewH: number, groundY: number, time: number,
@@ -77,7 +202,14 @@ export function drawCanvasBackground(
     return;
   }
   const sky = ctx.createLinearGradient(0, 0, 0, viewH);
-  if (theme === "bamboo") {
+  if (theme === "field") {
+    // 野戦: mountains and clouds only (2026-12-31) — plain sky,
+    // no sun disc, camp, tents, banners or grassy plain.
+    sky.addColorStop(0, "#7fb6e4");
+    sky.addColorStop(0.5, "#c9e4ef");
+    sky.addColorStop(0.82, "#f6e3b4");
+    sky.addColorStop(1, "#f3dfae");
+  } else if (theme === "bamboo") {
     sky.addColorStop(0, "#a8d8c8");
     sky.addColorStop(0.5, "#d8ecd2");
     sky.addColorStop(0.82, "#f2ecc8");
@@ -96,19 +228,21 @@ export function drawCanvasBackground(
   ctx.fillStyle = sky;
   ctx.fillRect(0, 0, viewW, viewH);
 
-  // Sun with soft glow
-  const glow = ctx.createRadialGradient(824, 80, 8, 824, 80, 96);
-  glow.addColorStop(0, "rgba(250,220,130,0.95)");
-  glow.addColorStop(0.35, "rgba(246,214,124,0.45)");
-  glow.addColorStop(1, "rgba(246,214,124,0)");
-  ctx.fillStyle = glow;
-  ctx.fillRect(824 - 96, 80 - 96, 192, 192);
-  ctx.fillStyle = "#f8dc8a";
-  ellipse(ctx, 824, 80, 32, 32);
-  ctx.fill();
-  ctx.strokeStyle = "rgba(214,164,60,0.6)";
-  ctx.lineWidth = 2;
-  ctx.stroke();
+  // Sun with soft glow (not on the 野戦 field: mountains and clouds only)
+  if (theme !== "field") {
+    const glow = ctx.createRadialGradient(824, 80, 8, 824, 80, 96);
+    glow.addColorStop(0, "rgba(250,220,130,0.95)");
+    glow.addColorStop(0.35, "rgba(246,214,124,0.45)");
+    glow.addColorStop(1, "rgba(246,214,124,0)");
+    ctx.fillStyle = glow;
+    ctx.fillRect(824 - 96, 80 - 96, 192, 192);
+    ctx.fillStyle = "#f8dc8a";
+    ellipse(ctx, 824, 80, 32, 32);
+    ctx.fill();
+    ctx.strokeStyle = "rgba(214,164,60,0.6)";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
 
   // Clouds (slow parallax, layered puffs with shaded undersides)
   for (let i = 0; i < 7; i++) {
@@ -125,7 +259,11 @@ export function drawCanvasBackground(
     ellipse(ctx, cx + 2 * s, cy + 9 * s, 46 * s, 9 * s); ctx.fill();
   }
 
-  if (theme === "bamboo") {
+  if (theme === "field") {
+    // 野戦: two mountain ridges under the clouds, nothing else.
+    ridge(ctx, camX, viewW, viewH, 0.14, 330, 104, "#8aa5b8", "#aec6d4");
+    ridge(ctx, camX, viewW, viewH, 0.3, 388, 76, "#6d8a5e", "#8cab77");
+  } else if (theme === "bamboo") {
     ridge(ctx, camX, viewW, viewH, 0.14, 336, 118, "#7da88e", "#a3c4ae");
     ridge(ctx, camX, viewW, viewH, 0.3, 392, 88, "#4e7d5a", "#6b9c74");
     // Layered bamboo grove silhouettes (parallax)
@@ -173,9 +311,10 @@ export function drawCanvasBackground(
     drawCastle(ctx, cx0 - castleSpan, groundY - 4, 122, 0.42);
   }
 
-  // Drifting petals (town/castle) or bamboo leaves
+  // Drifting petals (town/castle) or bamboo leaves. The 野戦 field
+  // stays bare: mountains and clouds only.
   ctx.fillStyle = theme === "bamboo" ? "rgba(110,180,110,0.8)" : "rgba(246,183,205,0.85)";
-  for (let i = 0; i < 26; i++) {
+  for (let i = 0; theme !== "field" && i < 26; i++) {
     const speed = 14 + hash(i, 11) * 22;
     const px = (((hash(i, 5) * (viewW + 120) + time * speed - camX * 0.25) % (viewW + 120)) + viewW + 120) % (viewW + 120) - 60;
     const py = ((hash(i, 9) * viewH + time * (10 + hash(i, 13) * 16)) % (viewH + 40)) - 20
@@ -307,16 +446,18 @@ export function drawCastle(ctx: Ctx, cx: number, bottom: number, h: number, alph
 // ---------------------------------------------------------------------------
 export interface SolidShape {
   x: number; y: number; w: number; h: number; kind: string;
+  /** Legacy grass flag; ignored since grass blocks were retired. */
   cap?: boolean; style?: string;
   /** Slope surface offsets from y at the left / right edges. */
   slope?: { left: number; right: number };
 }
 
 export function drawGroundCanvas(
-  ctx: Ctx, s: SolidShape, camX: number, viewW: number, time: number,
-  // Exposed top-edge segments [x0, x1] (world px) that may carry grass.
-  // Segments covered by another solid sitting on this one are excluded,
-  // so stacked lower tiles never show grass. Undefined = whole top.
+  ctx: Ctx, s: SolidShape, camX: number, viewW: number, _time: number,
+  // Exposed top-edge segments [x0, x1] (world px): parts of the top
+  // surface not covered by another solid resting on this one. Only
+  // these get the lighter surface strip, so stacked tiles read as one
+  // continuous body. Undefined = whole top.
   capSegments?: [number, number][],
 ) {
   const x0 = Math.max(s.x, camX - 40);
@@ -336,10 +477,22 @@ export function drawGroundCanvas(
   }
   ctx.clip();
 
+  // Everything below is keyed on WORLD coordinates, never on this
+  // solid's own top edge: editor tiles stacked or lined up in any
+  // arrangement (and preset ground meeting editor ground) share the
+  // same gradient, strata and speckle phase at the same world y, so
+  // no seam line or colour step shows between neighbours. Grass is
+  // never drawn -- grass-bearing blocks were retired; the exposed
+  // surface gets a bare topsoil / dressed-stone strip instead.
+  const segments = (capSegments ?? [[s.x, s.x + s.w]])
+    .map(([a, b]) => [Math.max(a, x0), Math.min(b, x1)] as [number, number])
+    .filter(([a, b]) => b > a);
+
   if (s.kind === "stone") {
-    const g = ctx.createLinearGradient(0, s.y, 0, s.y + Math.min(s.h, 220));
-    g.addColorStop(0, "#9aa0a8");
-    g.addColorStop(1, "#767d88");
+    const g = ctx.createLinearGradient(0, 0, 0, 720);
+    g.addColorStop(0, "#a7adb6");
+    g.addColorStop(0.62, "#8f959f");
+    g.addColorStop(1, "#6f767f");
     ctx.fillStyle = g;
     ctx.fillRect(s.x, s.y, s.w, s.h);
     // Ashlar stone rows, offset per row, keyed on world coordinates.
@@ -379,38 +532,43 @@ export function drawGroundCanvas(
       }
     }
   } else {
-    // Dirt body
-    const g = ctx.createLinearGradient(0, s.y, 0, s.y + Math.min(s.h, 240));
-    g.addColorStop(0, "#9a7448");
-    g.addColorStop(0.35, "#86613c");
-    g.addColorStop(1, "#6d4e30");
+    // Dirt body, shaded by world depth only.
+    const g = ctx.createLinearGradient(0, 0, 0, 720);
+    g.addColorStop(0, "#a37c4e");
+    g.addColorStop(0.62, "#8a653e");
+    g.addColorStop(1, "#644628");
     ctx.fillStyle = g;
     ctx.fillRect(s.x, s.y, s.w, s.h);
-    // Wavy strata bands following world Y — continuous across segments.
-    for (let band = 0; band < 6; band++) {
-      const by = s.y + 34 + band * 34;
-      if (by > s.y + s.h) break;
+    // Wavy strata bands on a world-Y lattice -- the same band crosses
+    // every tile at the same height, so stacked rows stay continuous.
+    const bandGap = 34;
+    const bandStart = Math.floor(s.y / bandGap);
+    const bandEnd = Math.ceil((s.y + s.h) / bandGap);
+    for (let band = bandStart; band <= bandEnd; band++) {
+      const by = band * bandGap + 17;
       ctx.beginPath();
       for (let x = x0; x <= x1; x += 16) {
         const y = by + Math.sin(x * 0.018 + band * 2.1) * 5 + Math.sin(x * 0.05 + band) * 2;
         if (x === x0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
       }
-      ctx.strokeStyle = band % 2 === 0 ? "rgba(70,48,26,0.35)" : "rgba(196,158,104,0.28)";
+      ctx.strokeStyle = ((band % 2) + 2) % 2 === 0
+        ? "rgba(70,48,26,0.35)" : "rgba(196,158,104,0.28)";
       ctx.lineWidth = 7;
       ctx.stroke();
     }
-    // Pebbles & speckles on a world grid
+    // Pebbles & speckles on a world grid (no bare band under the top
+    // edge: a covered tile must look identical to the body below it;
+    // the exposed-surface strip below covers the top few px anyway).
     const cell = 30;
     const cx0 = Math.floor(x0 / cell);
     const cx1 = Math.ceil(x1 / cell);
-    const cy0 = Math.floor((s.y + 16) / cell);
+    const cy0 = Math.floor(s.y / cell);
     const cy1 = Math.ceil((s.y + s.h) / cell);
     for (let gy = cy0; gy <= cy1; gy++) {
       for (let gx = cx0; gx <= cx1; gx++) {
         const h1 = hash(gx * 3, gy * 7);
         const px = gx * cell + h1 * (cell - 8) + 4;
         const py = gy * cell + hash(gx, gy * 11) * (cell - 8) + 4;
-        if (py < s.y + 18) continue;
         if (h1 > 0.72) {
           ctx.fillStyle = "rgba(120,124,130,0.8)";
           ellipse(ctx, px, py, 4.5 + h1 * 3, 3 + h1 * 2);
@@ -427,25 +585,15 @@ export function drawGroundCanvas(
     }
   }
 
-  // Grass cap (both dirt and stone tops): scalloped edge + swaying blades.
-  // Castle stonework opts out with cap: false. Only the exposed segments
-  // of the top edge get grass — never under a tile stacked on top.
-  const segments = (capSegments ?? [[s.x, s.x + s.w]])
-    .map(([a, b]) => [Math.max(a, x0), Math.min(b, x1)] as [number, number])
-    .filter(([a, b]) => b > a);
-  if (s.cap !== false && s.slope) {
-    // Grass band following the slope surface: a strip hanging 13px
-    // below the surface line, scalloped lower edge, blades along it.
-    // Only on exposed segments (not under a crate / block resting on
-    // the slope), same rule as flat tops.
+  // Exposed surface strip (bare topsoil / dressed stone, never
+  // grass): only where nothing rests on top, so a tile buried under
+  // its neighbour shows no line at the joint at all.
+  const stone = s.kind === "stone";
+  if (s.slope) {
     const surfY = (x: number) =>
       s.y + s.slope!.left + (s.slope!.right - s.slope!.left) * ((x - s.x) / s.w);
     for (const [segX0, segX1] of segments) {
-      const gg = ctx.createLinearGradient(0, Math.min(surfY(segX0), surfY(segX1)), 0,
-        Math.max(surfY(segX0), surfY(segX1)) + 16);
-      gg.addColorStop(0, "#69b455");
-      gg.addColorStop(1, "#47853a");
-      ctx.fillStyle = gg;
+      ctx.fillStyle = stone ? "#aeb4bc" : "#9a7448";
       ctx.beginPath();
       ctx.moveTo(segX0, surfY(segX0));
       ctx.lineTo(segX1, surfY(segX1));
@@ -455,81 +603,30 @@ export function drawGroundCanvas(
       ctx.fill();
       for (let x = Math.floor(segX0 / 16) * 16; x <= segX1; x += 16) {
         const r = 7 + hash(x / 16, 3) * 4;
-        ellipse(ctx, x + 8, surfY(x + 8) + 10, r, 6);
+        ellipse(ctx, x + 8, surfY(x + 8) + 10, r, 5);
         ctx.fill();
       }
-      ctx.strokeStyle = "#7cc465";
-      ctx.lineWidth = 4;
+      ctx.strokeStyle = stone ? "#d3d8de" : "#c39a63";
+      ctx.lineWidth = 3;
       ctx.beginPath();
       ctx.moveTo(segX0, surfY(segX0) + 1);
       ctx.lineTo(segX1, surfY(segX1) + 1);
       ctx.stroke();
-      ctx.lineCap = "round";
-      for (let x = Math.floor(segX0 / 11) * 11; x <= segX1; x += 11) {
-        const h1 = hash(x / 11, 21);
-        if (h1 < 0.25) continue;
-        const sway = Math.sin(time * 2.2 + x * 0.05) * 2.4;
-        const bh = 7 + h1 * 8;
-        const by = surfY(x + 3) + 3;
-        ctx.strokeStyle = h1 > 0.7 ? "#5da34b" : "#4c8f3e";
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.moveTo(x + 3, by);
-        ctx.quadraticCurveTo(x + 3 + sway * 0.4, by - bh * 0.6, x + 3 + sway, by - bh);
-        ctx.stroke();
+    }
+  } else {
+    for (const [segX0, segX1] of segments) {
+      ctx.fillStyle = stone ? "#aeb4bc" : "#9a7448";
+      ctx.fillRect(segX0, s.y, segX1 - segX0, 10);
+      for (let x = Math.floor(segX0 / 16) * 16; x <= segX1; x += 16) {
+        const r = 7 + hash(x / 16, 3) * 4;
+        ellipse(ctx, x + 8, s.y + 9, r, 5);
+        ctx.fill();
       }
+      ctx.fillStyle = stone ? "#d3d8de" : "#c39a63";
+      ctx.fillRect(segX0, s.y, segX1 - segX0, 3);
     }
-  } else if (s.cap !== false) {
-  const capH = 15;
-  for (const [segX0, segX1] of segments) {
-  const x0 = segX0;
-  const x1 = segX1;
-  const gg = ctx.createLinearGradient(0, s.y, 0, s.y + capH + 6);
-  gg.addColorStop(0, "#69b455");
-  gg.addColorStop(1, "#47853a");
-  ctx.fillStyle = gg;
-  ctx.fillRect(x0, s.y, x1 - x0, capH - 4);
-  for (let x = Math.floor(x0 / 16) * 16; x <= x1; x += 16) {
-    const r = 7 + hash(x / 16, 3) * 4;
-    ellipse(ctx, x + 8, s.y + capH - 5, r, 6);
-    ctx.fill();
-  }
-  ctx.fillStyle = "#7cc465";
-  ctx.fillRect(x0, s.y, x1 - x0, 4);
-  // Blades
-  ctx.lineCap = "round";
-  for (let x = Math.floor(x0 / 11) * 11; x <= x1; x += 11) {
-    const h1 = hash(x / 11, 21);
-    if (h1 < 0.25) continue;
-    const sway = Math.sin(time * 2.2 + x * 0.05) * 2.4;
-    const bh = 7 + h1 * 8;
-    ctx.strokeStyle = h1 > 0.7 ? "#5da34b" : "#4c8f3e";
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(x + 3, s.y + 3);
-    ctx.quadraticCurveTo(x + 3 + sway * 0.4, s.y + 3 - bh * 0.6, x + 3 + sway, s.y + 3 - bh);
-    ctx.stroke();
-    if (h1 > 0.93) {
-      ctx.fillStyle = "#f6d67c";
-      ellipse(ctx, x + 3 + sway, s.y + 1 - bh, 2.6, 2.6);
-      ctx.fill();
-    }
-  }
-  }
   }
   ctx.restore();
-  // Crisp top edge line (along the surface for slopes)
-  if (s.slope) {
-    ctx.strokeStyle = s.cap === false ? "rgba(52,60,72,0.85)" : "rgba(46,94,38,0.8)";
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(s.x, s.y + s.slope.left);
-    ctx.lineTo(s.x + s.w, s.y + s.slope.right);
-    ctx.stroke();
-  } else {
-    ctx.fillStyle = s.cap === false ? "rgba(52,60,72,0.85)" : "rgba(46,94,38,0.8)";
-    ctx.fillRect(s.x, s.y, s.w, 2);
-  }
 }
 
 // Tiled roof slab (瓦屋根): walkable flat top, rows of curved tiles below,
@@ -804,10 +901,11 @@ export function drawDropSpikeCanvas(
   ctx.save();
   ctx.globalAlpha = alpha;
   ctx.translate(cx, top);
-  if (state !== "falling") {
-    // Chain up out of frame. While stuck / raising the spike is far
-    // below its hanging spot, so the chain runs the whole way up to
-    // the ceiling winch; the wooden bracket only shows at the top.
+  {
+    // Chain up out of frame, drawn in EVERY state — hanging, shaking,
+    // falling, stuck and raising — so the spike never looks detached
+    // from its winch. Below the hanging spot the chain runs the whole
+    // way up; the wooden bracket only shows at the top.
     const atTop = state === "hanging" || state === "shaking";
     ctx.strokeStyle = "#4c4f55";
     ctx.lineWidth = 3.4;
@@ -817,6 +915,15 @@ export function drawDropSpikeCanvas(
     ctx.lineTo(0, 2);
     ctx.stroke();
     ctx.setLineDash([]);
+    // Chain links over the dashes so it reads as a chain, not a rope.
+    ctx.strokeStyle = "rgba(30,34,40,0.85)";
+    ctx.lineWidth = 1.6;
+    const chainTop = atTop ? -170 : -640;
+    for (let ly = -12; ly > chainTop; ly -= 18) {
+      ctx.beginPath();
+      ctx.ellipse(0, ly, 3.4, 5.4, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
     if (atTop) {
       ctx.fillStyle = "#5d4023";
       ctx.fillRect(-17, -6, 34, 8);
@@ -871,11 +978,13 @@ export function drawDropSpikeCanvas(
 /**
  * Pop-up stakes （出現棘）: iron plate anchored in a 48x48 cell at
  * (x, y), three stakes thrusting out in `dir`. ext01 0 = fully hidden
- * (only the plate + slots show), 1 = fully extended (40px).
+ * (only the plate + slots show), 1 = fully extended. Full reach is
+ * lengthTiles blocks minus the plate inset (default 3 tiles = 136px;
+ * 1 tile = the old 40px), editor-adjustable per spike.
  */
 export function drawPopSpikeCanvas(
   ctx: Ctx, x: number, y: number, dir: "up" | "down" | "left" | "right",
-  ext01: number, warning: boolean,
+  ext01: number, warning: boolean, lengthTiles = 3,
 ) {
   ctx.save();
   ctx.translate(x + 24, y + 24);
@@ -883,7 +992,8 @@ export function drawPopSpikeCanvas(
     : dir === "down" ? Math.PI : -Math.PI / 2;
   ctx.rotate(ang);
   // Local frame: stakes thrust toward -y from the plate at y=+16..24.
-  const ext = Math.max(0, Math.min(1, ext01)) * 40;
+  const ext = Math.max(0, Math.min(1, ext01)) *
+    (Math.min(4, Math.max(1, lengthTiles)) * 48 - 8);
   for (const ox of [-15, 0, 15]) {
     if (ext <= 0.5) break;
     const sg = ctx.createLinearGradient(ox - 5, 0, ox + 5, 0);
@@ -891,15 +1001,30 @@ export function drawPopSpikeCanvas(
     sg.addColorStop(0.5, "#e6eef6");
     sg.addColorStop(1, "#596068");
     ctx.fillStyle = sg;
+    // Long stake: parallel shaft tapering to the point, so a 3-4
+    // block reach still reads as a solid iron spike.
+    const shoulder = 18 - ext * 0.78;
     ctx.beginPath();
     ctx.moveTo(ox - 5, 18);
+    ctx.lineTo(ox - 2.4, shoulder);
     ctx.lineTo(ox, 18 - ext);
+    ctx.lineTo(ox + 2.4, shoulder);
     ctx.lineTo(ox + 5, 18);
     ctx.closePath();
     ctx.fill();
     ctx.strokeStyle = OUTLINE;
     ctx.lineWidth = 1.6;
     ctx.stroke();
+    // Segment rings every block along the shaft.
+    ctx.strokeStyle = "rgba(38,48,63,0.55)";
+    ctx.lineWidth = 1.4;
+    for (let d = 44; d < ext - 14; d += 46) {
+      const wHalf = 5 - (d / Math.max(1, ext)) * 2.2;
+      ctx.beginPath();
+      ctx.moveTo(ox - wHalf, 18 - d);
+      ctx.lineTo(ox + wHalf, 18 - d);
+      ctx.stroke();
+    }
   }
   // Anchor plate with slots + rivets; rim glows while warning.
   const g = ctx.createLinearGradient(0, 12, 0, 26);
@@ -969,7 +1094,8 @@ export function drawBarrelCanvas(ctx: Ctx, x: number, y: number, w: number, h: n
   ctx.restore();
 }
 
-// Wooden one-way platform: planks on a beam with brackets; top is flush.
+// Wooden one-way platform: planks on a beam with scaffold legs
+// reaching one tile below the top; top is flush.
 export function drawPlatformCanvas(ctx: Ctx, x: number, y: number, w: number, style: string = "wood") {
   ctx.save();
   ctx.translate(x, y);
@@ -1032,18 +1158,33 @@ export function drawPlatformCanvas(ctx: Ctx, x: number, y: number, w: number, st
     ctx.restore();
     return;
   }
-  // Brackets under the beam
+  // Scaffold braces under the beam: an X (cross brace) per tile,
+  // running from under the beam (y=10) down to y=48 -- one full tile
+  // below the board's top. Boards stacked a tile apart therefore
+  // stand on the board below like a yagura (watchtower scaffold)
+  // with a lattice of X braces, and a board one tile above the
+  // ground plants its feet on the ground. (This replaced an
+  // inverted-V-plus-rung brace that read as the letter A.) Drawing
+  // only: collision stays the board's top surface (one-way), the
+  // braces have no hitbox, and where they overlap terrain they
+  // simply read as posts in front of / planted into it.
   ctx.strokeStyle = "#6d4a26";
-  ctx.lineWidth = 5;
+  ctx.lineWidth = 5.5;
   ctx.lineCap = "round";
-  const brackets = Math.max(2, Math.round(w / 90));
+  const brackets = Math.max(1, Math.round(w / 48));
+  const half = Math.max(10, Math.min(20, w / brackets / 2 - 5));
   for (let i = 0; i < brackets; i++) {
     const bx = ((i + 0.5) * w) / brackets;
     ctx.beginPath();
-    ctx.moveTo(bx - 16, 26);
-    ctx.lineTo(bx, 10);
-    ctx.lineTo(bx + 16, 26);
+    ctx.moveTo(bx - half, 10);
+    ctx.lineTo(bx + half, 48);
+    ctx.moveTo(bx + half, 10);
+    ctx.lineTo(bx - half, 48);
     ctx.stroke();
+    // Bolt where the two diagonals cross.
+    ctx.fillStyle = "#4a4238";
+    ellipse(ctx, bx, 29, 3, 3);
+    ctx.fill();
   }
   // Beam
   ctx.fillStyle = "#7d5527";
@@ -1178,6 +1319,7 @@ export function drawDecorCanvas(
     case "chest": drawChest(ctx); break;
     case "bamboo": drawBamboo(ctx, time); break;
     case "yagura": drawYagura(ctx); break;
+    case "jinmaku": drawJinmaku(ctx, time); break;
     // Indoor props for the tenshu (stage 4) — background only, no collision.
     case "andon": drawAndon(ctx, time); break;
     case "shokudai": drawShokudai(ctx, time); break;
@@ -1238,41 +1380,129 @@ function drawFence(ctx: Ctx) {
   }
 }
 
-function drawFlag(ctx: Ctx, time: number, nobori: boolean) {
-  // Pole
-  limb(ctx, 0, 0, 0, -100, 5, "#6d4a26");
-  ctx.fillStyle = "#d4a017";
-  ellipse(ctx, 0, -102, 4, 4);
+/**
+ * 陣幕 (camp curtain) as background decor: indigo-and-white vertical
+ * stripes with red crest roundels on three poles, the same curtain
+ * as the 野戦 background's enemy camp, kept as a placeable prop after
+ * stage 1's background reverted to 城下 (2026-12-31). The hem hangs a
+ * little above the ground so the pole feet and the ground shadow
+ * read as planted; no collision (decor layer).
+ *
+ * Height (2026-12-31): enlarged to match the sakura tree. At the
+ * shared decor scale h=108 (u = 1.08) the pole finials top out at
+ * -116.7 units ≈ 126px above the base, the same as the sakura
+ * canopy top. Colours are muted a step so the bigger curtain stays
+ * behind the actors instead of competing with them.
+ */
+function drawJinmaku(ctx: Ctx, time: number) {
+  // Ground shadow first, so the curtain sits on the earth.
+  ctx.fillStyle = "rgba(60,45,25,0.16)";
+  ellipse(ctx, 0, -2, 88, 6.5);
   ctx.fill();
-  ctx.strokeStyle = OUTLINE;
+  // Poles (behind the cloth, feet at the origin line)
+  for (const px of [-76, 0, 76]) {
+    limb(ctx, px, 0, px, -113, 5, "#7a5a36");
+    ctx.fillStyle = "#96703f";
+    ellipse(ctx, px, -113, 3.7, 3.7);
+    ctx.fill();
+    ctx.strokeStyle = "rgba(38,48,63,0.72)";
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+  }
+  // Cloth with a gently waving bottom hem
+  const sway = Math.sin(time * 1.3) * 1.6;
+  const cloth = () => {
+    ctx.beginPath();
+    ctx.moveTo(-72, -102);
+    ctx.lineTo(72, -102);
+    ctx.lineTo(72, -12 + sway);
+    ctx.quadraticCurveTo(36, -7 - sway, 0, -11 + sway);
+    ctx.quadraticCurveTo(-36, -15 - sway, -72, -10 + sway);
+    ctx.closePath();
+  };
+  cloth();
+  ctx.fillStyle = "#e9e2d0";
+  ctx.fill();
+  ctx.save();
+  cloth();
+  ctx.clip();
+  // Indigo stripes (white bands between them carry the crests)
+  ctx.fillStyle = "#46597a";
+  for (const sx of [-56, -24, 8, 40]) ctx.fillRect(sx, -102, 16, 98);
+  // Soft fold shading at the band boundaries
+  ctx.fillStyle = "rgba(38,48,63,0.09)";
+  for (let fx = -64; fx <= 64; fx += 16) ctx.fillRect(fx, -102, 2.4, 98);
+  // Crest roundels on the white bands
+  ctx.fillStyle = "#a84a42";
+  for (const cx of [-64, -32, 0, 32, 64]) {
+    ellipse(ctx, cx, -57, 7.6, 7.6);
+    ctx.fill();
+  }
+  ctx.fillStyle = "#e9e2d0";
+  for (const cx of [-64, -32, 0, 32, 64]) {
+    ellipse(ctx, cx, -57, 3.6, 3.6);
+    ctx.fill();
+  }
+  ctx.restore();
+  cloth();
+  ctx.strokeStyle = "rgba(38,48,63,0.72)";
+  ctx.lineWidth = 2;
+  ctx.lineJoin = "round";
+  ctx.stroke();
+  // Top rope tying the cloth to the poles
+  limb(ctx, -78, -102, 78, -102, 2.6, "#96754a");
+  for (const px of [-76, 0, 76]) {
+    ctx.strokeStyle = "#6d4f2c";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(px - 3, -106);
+    ctx.lineTo(px + 3, -98);
+    ctx.moveTo(px + 3, -106);
+    ctx.lineTo(px - 3, -98);
+    ctx.stroke();
+  }
+}
+
+function drawFlag(ctx: Ctx, time: number, nobori: boolean) {
+  // Pole. The nobori pole is taller (2026-12-31): at the shared
+  // decor scale h=108 its finial tops out at -116.7 units ≈ 126px
+  // above the base, the same height as the sakura canopy and the
+  // 陣幕 poles. The hata-jirushi flag keeps its previous size.
+  const poleTop = nobori ? -113 : -100;
+  limb(ctx, 0, 0, 0, poleTop, 5, nobori ? "#7a5a36" : "#6d4a26");
+  ctx.fillStyle = nobori ? "#c9a13c" : "#d4a017";
+  ellipse(ctx, 0, poleTop - (nobori ? 0 : 2), nobori ? 3.7 : 4, nobori ? 3.7 : 4);
+  ctx.fill();
+  ctx.strokeStyle = nobori ? "rgba(38,48,63,0.72)" : OUTLINE;
   ctx.lineWidth = 1.4;
   ctx.stroke();
   const wave = Math.sin(time * 3.4) * 3;
   if (nobori) {
-    // Vertical banner hanging from a crossbar
-    limb(ctx, 0, -96, 34, -96, 4, "#6d4a26");
+    // Vertical banner hanging from a crossbar, longer than before so
+    // the cloth itself reads bigger; muted colours keep it a backdrop.
+    limb(ctx, 0, -108, 35, -108, 4, "#7a5a36");
     ctx.beginPath();
-    ctx.moveTo(3, -96);
-    ctx.lineTo(33, -96);
-    ctx.quadraticCurveTo(36 + wave, -58, 31 + wave, -22);
+    ctx.moveTo(3, -108);
+    ctx.lineTo(34, -108);
+    ctx.quadraticCurveTo(37 + wave, -64, 32 + wave, -22);
     ctx.lineTo(5, -22);
-    ctx.quadraticCurveTo(1, -58, 3, -96);
+    ctx.quadraticCurveTo(1, -64, 3, -108);
     ctx.closePath();
-    ctx.fillStyle = "#f4efe2";
+    ctx.fillStyle = "#ece5d3";
     ctx.fill();
-    ctx.strokeStyle = OUTLINE;
+    ctx.strokeStyle = "rgba(38,48,63,0.72)";
     ctx.lineWidth = 2;
     ctx.stroke();
-    ctx.fillStyle = "#c0392b";
-    ctx.fillRect(3, -96, 30, 12);
-    ellipse(ctx, 18 + wave * 0.4, -62, 9, 9);
+    ctx.fillStyle = "#b04a40";
+    ctx.fillRect(3, -108, 31, 13);
+    ellipse(ctx, 18 + wave * 0.4, -72, 9.5, 9.5);
     ctx.fill();
-    ctx.fillStyle = "#f4efe2";
-    ellipse(ctx, 18 + wave * 0.4, -62, 4.6, 4.6);
+    ctx.fillStyle = "#ece5d3";
+    ellipse(ctx, 18 + wave * 0.4, -72, 4.8, 4.8);
     ctx.fill();
-    ctx.fillStyle = "#1e3a5f";
-    ctx.fillRect(6, -38, 24, 5);
-    ctx.fillRect(6, -30, 24, 5);
+    ctx.fillStyle = "#33506f";
+    ctx.fillRect(6, -44, 25, 5);
+    ctx.fillRect(6, -35, 25, 5);
   } else {
     // Hata-jirushi style flag
     ctx.beginPath();
@@ -2374,6 +2604,10 @@ export interface PlayerPose {
   cx: number; bottom: number; dir: 1 | -1;
   anim: string; animT: number; vx: number; vy: number;
   attackStage: number; attackT: number; attackDur: number;
+  /** Move flavour: drives the drawn arc per move of the form
+   *  (katana moves + spear thrust / sweep / spinning rush). */
+  attackKind?: "down" | "up" | "thrust" | "rising" | "slam" | "iai"
+    | "spearThrust" | "spearSweep" | "spearRush";
   /** Equipped weapon: katana | spear | gun | bomb. */
   weapon?: string;
   /** Koban weapon-power level 0-3 (spear draws longer, etc.). */
@@ -2416,7 +2650,15 @@ export function drawPlayerCanvas(ctx: Ctx, p: PlayerPose) {
   else if (p.anim === "jump") lean = 0.08;
   else if (p.anim === "fall") lean = -0.06;
   if (p.hurt) lean = -0.32;
-  if (attacking) lean = p.attackStage >= 2 ? 0.22 : 0.14;
+  if (attacking) lean = p.attackKind === "iai" ? 0.48
+    : p.attackKind === "spearRush" ? 0.42
+    : p.attackKind === "thrust" ? 0.3
+    : p.attackKind === "slam" ? 0.34
+    : p.attackKind === "rising" ? -0.06
+    : p.attackKind === "down" || p.attackKind === "spearThrust" ||
+        p.attackKind === "spearSweep" ? 0.22
+    : p.attackKind === "up" ? 0.1
+    : 0.14;
 
   if (p.dead) {
     const k = Math.min(1, p.deadT * 2.4);
@@ -2575,12 +2817,18 @@ export function drawPlayerCanvas(ctx: Ctx, p: PlayerPose) {
     ctx.stroke();
   };
   if (attacking && p.weapon === "spear") {
-    // Spear: stage 0 long thrust, stage 1 wide sweep (nagi-harai).
+    // Spear: thrust (single at Lv0-1, 三連突き at Lv2+), wide sweep
+    // (nagi-harai), and the Lv3 spinning rush （突進）.
     const q = Math.min(1, p.attackT / Math.max(0.01, p.attackDur));
-    if (p.attackStage === 0) {
-      const ext = Math.sin(Math.min(1, q * 1.15) * Math.PI) * 52;
-      const gripF: [number, number] = [shoulder[0] + 20 + ext * 0.5, shoulder[1] + 12];
-      const gripB: [number, number] = [shoulder[0] - 6 + ext * 0.35, shoulder[1] + 18];
+    if (p.attackKind === "spearThrust" || p.attackKind === undefined) {
+      // 三連突き varies the thrust line per poke (high / low / centre,
+      // the third driving deepest) so the three hits read apart.
+      const triple = (p.powerLevel ?? 0) >= 2;
+      const lineOff = triple ? [-9, 8, 0][Math.min(p.attackStage, 2)] ?? 0 : 0;
+      const extScale = triple && p.attackStage === 2 ? 1.18 : 1;
+      const ext = Math.sin(Math.min(1, q * 1.15) * Math.PI) * 52 * extScale;
+      const gripF: [number, number] = [shoulder[0] + 20 + ext * 0.5, shoulder[1] + 12 + lineOff];
+      const gripB: [number, number] = [shoulder[0] - 6 + ext * 0.35, shoulder[1] + 18 + lineOff * 0.7];
       const butt: [number, number] = [gripB[0] - 40, gripB[1] + 5];
       const tipBase: [number, number] = [gripF[0] + 82 + (p.powerLevel ?? 0) * 22, gripF[1] - 4];
       const tip: [number, number] = [tipBase[0] + 26, tipBase[1] - 1];
@@ -2607,6 +2855,84 @@ export function drawPlayerCanvas(ctx: Ctx, p: PlayerPose) {
       handDot(gripB);
       limb(ctx, shoulder[0], shoulder[1], gripF[0], gripF[1], 12, NAVY);
       handDot(gripF);
+    } else if (p.attackKind === "spearRush") {
+      // 突進: the spear spins three full turns around the shoulder
+      // during the dash (first ~65% of the stage; game.ts
+      // SPEAR_RUSH.dashDur 0.40 of 0.62s), tip orbiting at the 124px
+      // hit radius so the circle reads as covering front and back.
+      // Recovery eases the spear back to a forward guard.
+      const dashQ = Math.min(1, p.attackT / 0.4);
+      const spinning = p.attackT <= 0.4;
+      const spinAng = -1.2 + dashQ * 3 * Math.PI * 2;
+      const recQ = spinning ? 0
+        : Math.min(1, (p.attackT - 0.4) / Math.max(0.01, p.attackDur - 0.4));
+      const ang = spinning ? spinAng
+        : spinAng + (-0.35 - (spinAng % (Math.PI * 2))) *
+            (1 - Math.pow(1 - recQ, 2));
+      const centre: [number, number] = [shoulder[0] + 4, shoulder[1] + 6];
+      if (spinning) {
+        // Speed lines streaming past the rushing body.
+        ctx.strokeStyle = "rgba(170,225,190,0.75)";
+        ctx.lineWidth = 3;
+        ctx.lineCap = "round";
+        for (const off of [-44, -24, 16, 34]) {
+          ctx.beginPath();
+          ctx.moveTo(-64, shoulder[1] + off);
+          ctx.lineTo(-14, shoulder[1] + off);
+          ctx.stroke();
+        }
+        // Trailing spin arcs at the tip radius and inside it.
+        for (let i = 0; i < 3; i++) {
+          const r = 124 - i * 15;
+          ctx.beginPath();
+          ctx.arc(centre[0], centre[1], r,
+            ang - 2.4 * (1 - i * 0.22), ang, false);
+          ctx.strokeStyle = i === 0
+            ? "rgba(255,255,255,0.9)"
+            : `rgba(170,225,190,${0.55 - i * 0.16})`;
+          ctx.lineWidth = 8 - i * 2.4;
+          ctx.lineCap = "round";
+          ctx.stroke();
+        }
+      }
+      const ux = Math.cos(ang), uy = Math.sin(ang);
+      const tipBase: [number, number] = [
+        centre[0] + ux * 98, centre[1] + uy * 98,
+      ];
+      const tip: [number, number] = [
+        centre[0] + ux * 124, centre[1] + uy * 124,
+      ];
+      const butt: [number, number] = [
+        centre[0] - ux * 68, centre[1] - uy * 68,
+      ];
+      limb(ctx, butt[0], butt[1], tipBase[0], tipBase[1], 4.8, "#8a5f30");
+      const px = -uy, py = ux;
+      poly(ctx, [
+        tip,
+        [tipBase[0] + px * 4.6, tipBase[1] + py * 4.6],
+        [tipBase[0] - px * 4.6, tipBase[1] - py * 4.6],
+      ], "#e8eef4");
+      // Red tassel trailing from the spearhead base.
+      ctx.strokeStyle = RED;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(tipBase[0] - ux * 3, tipBase[1] - uy * 3);
+      ctx.quadraticCurveTo(
+        tipBase[0] - ux * 14 - px * 6, tipBase[1] - uy * 14 - py * 6,
+        tipBase[0] - ux * 22 - px * 12, tipBase[1] - uy * 22 - py * 12,
+      );
+      ctx.stroke();
+      // Both hands ride the shaft near the spin centre.
+      const gripF: [number, number] = [
+        centre[0] + ux * 20, centre[1] + uy * 20,
+      ];
+      const gripB: [number, number] = [
+        centre[0] - ux * 24, centre[1] - uy * 24,
+      ];
+      limb(ctx, -3, shoulderY + 3, gripB[0], gripB[1], 11, NAVY_D);
+      handDot(gripB);
+      limb(ctx, shoulder[0], shoulder[1], gripF[0], gripF[1], 12, NAVY);
+      handDot(gripF);
     } else {
       const ease = 1 - Math.pow(1 - q, 2.2);
       const ang = -2.0 + 2.75 * ease;
@@ -2616,7 +2942,8 @@ export function drawPlayerCanvas(ctx: Ctx, p: PlayerPose) {
       ];
       if (q > 0.08 && q < 0.92) {
         for (let i = 0; i < 3; i++) {
-          const r = 92 + (p.powerLevel ?? 0) * 22 + i * 12;
+          // Arc tops out ~104px above the head, matching the hit band.
+          const r = 104 + (p.powerLevel ?? 0) * 22 + i * 12;
           ctx.beginPath();
           ctx.arc(shoulder[0], shoulder[1], r, ang - 1.25 * (1 - i * 0.2), ang, false);
           ctx.strokeStyle = i === 0
@@ -2697,51 +3024,135 @@ export function drawPlayerCanvas(ctx: Ctx, p: PlayerPose) {
     if (q < 0.45) {
       const bx = hand[0] + Math.cos(ang) * 7;
       const by = hand[1] + Math.sin(ang) * 7;
-      ellipse(ctx, bx, by, 10.5, 10.5);
+      // Bomb grows with the koban power level (same x1.14/Lv as
+      // game.ts bombVisualScaleFor; duplicated to avoid a cycle).
+      const s = 1 + 0.14 * Math.min(Math.max(p.powerLevel ?? 0, 0), 3);
+      ellipse(ctx, bx, by, 10.5 * s, 10.5 * s);
       ctx.fillStyle = "#2c2f34";
       ctx.fill();
       ctx.strokeStyle = OUTLINE;
       ctx.lineWidth = 1.8;
       ctx.stroke();
       ctx.fillStyle = "rgba(255,255,255,0.35)";
-      ellipse(ctx, bx - 3.4, by - 3.8, 3, 2.2);
+      ellipse(ctx, bx - 3.4 * s, by - 3.8 * s, 3 * s, 2.2 * s);
       ctx.fill();
       ctx.strokeStyle = "#c9b083";
       ctx.lineWidth = 2.2;
       ctx.beginPath();
-      ctx.moveTo(bx, by - 10);
-      ctx.quadraticCurveTo(bx + 5, by - 16, bx + 9, by - 14);
+      ctx.moveTo(bx, by - 10 * s);
+      ctx.quadraticCurveTo(bx + 5 * s, by - 16 * s, bx + 9 * s, by - 14 * s);
       ctx.stroke();
       const spark = 0.6 + Math.sin(p.time * 30) * 0.4;
       ctx.fillStyle = `rgba(255,${Math.round(150 + spark * 70)},60,0.95)`;
-      ellipse(ctx, bx + 10, by - 14, 3.2, 3.2);
+      ellipse(ctx, bx + 10 * s, by - 14 * s, 3.2, 3.2);
       ctx.fill();
     }
+  } else if (attacking && p.weapon === "katana" && p.attackKind === "thrust") {
+    // 刺突 finisher: pull the blade back to the hip, then stab
+    // straight forward with the whole body behind it. The hand and
+    // blade travel horizontally (no arc), with speed lines along
+    // the thrust line; reach grows a little with the power level.
+    const q = Math.min(1, p.attackT / Math.max(0.01, p.attackDur));
+    const ext = Math.sin(Math.min(1, q * 1.18) * Math.PI);
+    const hand: [number, number] = [
+      shoulder[0] + 2 + ext * 34,
+      shoulder[1] + 13 - ext * 3,
+    ];
+    const bladeLen = 60 + (p.powerLevel ?? 0) * 7;
+    const tip: [number, number] = [hand[0] + bladeLen, hand[1] - 3];
+    if (q > 0.14 && q < 0.82) {
+      ctx.strokeStyle = "rgba(160,220,255,0.85)";
+      ctx.lineWidth = 3;
+      ctx.lineCap = "round";
+      for (const off of [-12, 0, 12]) {
+        ctx.beginPath();
+        ctx.moveTo(hand[0] + 6, hand[1] + off);
+        ctx.lineTo(tip[0] - 12, tip[1] + off * 0.5);
+        ctx.stroke();
+      }
+      // Point flash at full extension
+      if (ext > 0.82) {
+        ctx.fillStyle = "rgba(255,255,255,0.95)";
+        ctx.beginPath();
+        ctx.moveTo(tip[0] + 13, tip[1]);
+        ctx.lineTo(tip[0] + 2, tip[1] - 5);
+        ctx.lineTo(tip[0] + 2, tip[1] + 5);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+    limb(ctx, shoulder[0], shoulder[1], hand[0], hand[1], 12, NAVY);
+    handDot(hand);
+    // Handle + guard + straight blade
+    limb(ctx, hand[0] - 11, hand[1] + 1, hand[0], hand[1], 5.5, "#1e2a3d");
+    ctx.fillStyle = "#d4a017";
+    ellipse(ctx, hand[0] + 2, hand[1], 4.4, 4.4);
+    ctx.fill();
+    ctx.strokeStyle = OUTLINE;
+    ctx.lineWidth = 1.3;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(hand[0] + 2, hand[1] - 2.2);
+    ctx.lineTo(tip[0], tip[1]);
+    ctx.lineTo(hand[0] + 2, hand[1] + 2.6);
+    ctx.closePath();
+    ctx.fillStyle = "#e8eef4";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(120,150,180,0.9)";
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
   } else if (attacking) {
 
     const q = Math.min(1, p.attackT / Math.max(0.01, p.attackDur));
     const ease = 1 - Math.pow(1 - q, 2.4);
-    // Swing arcs per combo stage (angle of the blade arm, 0 = forward)
-    const arcs: [number, number][] = [
-      [-2.15, 0.55], // 1: horizontal slash
-      [0.75, -2.3], // 2: reverse slash
-      [-2.75, 0.95], // 3: overhead finisher
-      [0.85, -2.5], // 4 (power Lv1): rising reverse slash
-      [-2.9, 1.05], // 5 (power Lv2): bigger overhead
-      [-2.3, 0.85], // 6 (power Lv3): final sweeping slash
-    ];
-    const [a0, a1] = arcs[p.attackStage] ?? arcs[0]!;
-    const ang = a0 + (a1 - a0) * ease;
+    // Swing arc per move of the form (angle of the blade arm,
+    // 0 = forward, negative = overhead). 振り下ろし sweeps down,
+    // 振り上げ / 切り上げ sweep up (切り上げ bigger, with the leap),
+    // 切りおろし raises the blade overhead first, then chops down,
+    // 居合 cuts level while dashing through.
+    const arcs: Record<string, [number, number]> = {
+      down: [-2.55, 0.75],
+      up: [0.85, -2.45],
+      rising: [0.95, -2.85],
+      slam: [-2.95, 0.95],
+      iai: [-1.2, 0.55],
+    };
+    const [a0, a1] = arcs[p.attackKind ?? "down"] ?? arcs.down!;
+    let ang: number;
+    if (p.attackKind === "slam") {
+      // Windup (first ~45%): blade rises from guard to overhead;
+      // then the chop falls fast with the dive.
+      ang = q < 0.45
+        ? -1.7 + (a0 + 1.7) * (q / 0.45)
+        : a0 + (a1 - a0) * (1 - Math.pow(1 - Math.min(1, (q - 0.45) / 0.4), 2.2));
+    } else {
+      ang = a0 + (a1 - a0) * ease;
+    }
     const hand: [number, number] = [
       shoulder[0] + Math.cos(ang) * 24,
       shoulder[1] + Math.sin(ang) * 24,
     ];
-    // Slash crescent (trailing arc)
-    if (q > 0.08 && q < 0.92) {
+    // 居合 speed lines streaming past the dashing body.
+    if (p.attackKind === "iai" && q < 0.78) {
+      ctx.strokeStyle = "rgba(160,220,255,0.8)";
+      ctx.lineWidth = 3;
+      ctx.lineCap = "round";
+      for (const off of [-46, -28, -8, 12]) {
+        ctx.beginPath();
+        ctx.moveTo(-58, shoulder[1] + off);
+        ctx.lineTo(-6, shoulder[1] + off);
+        ctx.stroke();
+      }
+    }
+    // Slash crescent (trailing arc); bigger for 切り上げ / 切りおろし / 居合.
+    // The slam's crescent only shows once the chop starts falling.
+    const bigArc = p.attackKind === "rising" || p.attackKind === "slam" ||
+      p.attackKind === "iai";
+    if (q > 0.08 && q < 0.92 && (p.attackKind !== "slam" || q >= 0.45)) {
       const dirSign = Math.sign(a1 - a0);
-      const trail = 1.15 * (p.attackStage >= 2 ? 1.35 : 1);
+      const trail = 1.15 * (bigArc ? 1.4 : 1);
       for (let i = 0; i < 3; i++) {
-        const r = 58 + i * 9 + (p.attackStage >= 2 ? 12 + (p.attackStage - 2) * 7 : 0);
+        const r = 58 + i * 9 + (bigArc ? 18 : p.attackKind === "up" ? 6 : 0);
         ctx.beginPath();
         ctx.arc(shoulder[0], shoulder[1], r, ang - dirSign * trail * (1 - i * 0.22), ang, dirSign < 0);
         ctx.strokeStyle = i === 0
@@ -2832,20 +3243,25 @@ export function drawPlayerCanvas(ctx: Ctx, p: PlayerPose) {
       const hand: [number, number] = [shoulder[0] + 13, shoulder[1] + 17 + sway * 0.5];
       limb(ctx, shoulder[0], shoulder[1], hand[0], hand[1], 12, NAVY);
       handDot(hand);
-      ellipse(ctx, hand[0] + 5, hand[1] + 3, 10, 10);
+      // Held bomb grows with the power level (r 10 -> 14.2 at Lv3).
+      const s = 1 + 0.14 * Math.min(Math.max(p.powerLevel ?? 0, 0), 3);
+      ellipse(ctx, hand[0] + 5, hand[1] + 3, 10 * s, 10 * s);
       ctx.fillStyle = "#2c2f34";
       ctx.fill();
       ctx.strokeStyle = OUTLINE;
       ctx.lineWidth = 1.8;
       ctx.stroke();
       ctx.fillStyle = "rgba(255,255,255,0.35)";
-      ellipse(ctx, hand[0] + 1.6, hand[1] - 0.6, 3, 2.2);
+      ellipse(ctx, hand[0] + 5 - 3.4 * s, hand[1] + 3 - 3.6 * s, 3 * s, 2.2 * s);
       ctx.fill();
       ctx.strokeStyle = "#c9b083";
       ctx.lineWidth = 2.2;
       ctx.beginPath();
-      ctx.moveTo(hand[0] + 5, hand[1] - 7);
-      ctx.quadraticCurveTo(hand[0] + 10, hand[1] - 13, hand[0] + 14, hand[1] - 11);
+      ctx.moveTo(hand[0] + 5, hand[1] + 3 - 10 * s);
+      ctx.quadraticCurveTo(
+        hand[0] + 5 + 5 * s, hand[1] + 3 - 16 * s,
+        hand[0] + 5 + 9 * s, hand[1] + 3 - 14 * s,
+      );
       ctx.stroke();
     }
   } else {
@@ -2981,9 +3397,17 @@ export function drawPlayerCanvas(ctx: Ctx, p: PlayerPose) {
 // Enemies — procedural walk / windup / attack for every kind.
 // ashigaru (katana), spear (long yari thrust), bow (yumi + arcing arrow),
 // gun (tanegashima, aim + recoil + ramrod reload), ninja (hood, mask,
-// shuriken, backflip). No ground shadows, matching the hero.
+// shuriken, backflip). Elites （上位刀/槍/弓足軽） reuse their base
+// kind's poses and weapon, told apart by a plain dark-iron helmet
+// (low dome + neck guard, deliberately NO showy maedate crest),
+// fuller lamellar armour with shoulder guards, deeper colours and a
+// slightly larger build; the spear elite also carries the big sashimono
+// back flag the plain spearman used to wear. No ground shadows,
+// matching the hero.
 // ---------------------------------------------------------------------------
-export type EnemyArtKind = "ashigaru" | "spear" | "bow" | "gun" | "ninja";
+export type EnemyArtKind =
+  | "ashigaru" | "spear" | "bow" | "gun" | "ninja"
+  | "katanaElite" | "spearElite" | "bowElite";
 
 export interface EnemyPose {
   cx: number; bottom: number; dir: 1 | -1;
@@ -2994,6 +3418,8 @@ export interface EnemyPose {
   aim: number;
   /** Gun reload progress 0..1, or -1 when not reloading. */
   reload: number;
+  /** Spear elite's chained sweep （薙ぎ） windup / strike pose. */
+  sweep?: boolean;
 }
 
 interface Palette {
@@ -3028,11 +3454,34 @@ const PALETTES: Record<EnemyArtKind, Palette> = {
     pantsD: "#171c31", wrap: "#2c3357", wrapD: "#232946", hat: "#232946",
     hatD: "#1a1f38", accent: "#c0392b", sleeve: "#232946",
   },
+  // Elites: same colour family as the base kind, deeper and richer;
+  // hat/hatD are the plain iron helmet tones.
+  katanaElite: {
+    armor: "#6e3b2a", armorD: "#532c1f", cloth: "#7a5a44", pants: "#453d34",
+    pantsD: "#38312a", wrap: "#5d5346", wrapD: "#4a4238", hat: "#3a3f47",
+    hatD: "#2b2f36", accent: "#c9a227", sleeve: "#5d4030",
+  },
+  spearElite: {
+    armor: "#1f3a5f", armorD: "#162c49", cloth: "#46586e", pants: "#333c4a",
+    pantsD: "#29313d", wrap: "#4c5666", wrapD: "#3e4756", hat: "#363c45",
+    hatD: "#282d34", accent: "#d8dee6", sleeve: "#2c4258",
+  },
+  bowElite: {
+    armor: "#234d33", armorD: "#1a3d28", cloth: "#5d7a5e", pants: "#3a4638",
+    pantsD: "#2f3a2e", wrap: "#55654e", wrapD: "#45543f", hat: "#383e42",
+    hatD: "#2a2f33", accent: "#e8c96a", sleeve: "#37543f",
+  },
 };
 
 export function drawEnemyCanvas(ctx: Ctx, e: EnemyPose) {
   const c = (normal: string) => (e.flash ? "#ffffff" : normal);
   const pal = PALETTES[e.kind];
+  const elite = e.kind === "katanaElite" || e.kind === "spearElite" || e.kind === "bowElite";
+  // Weapon / pose logic follows the base kind; elite only changes
+  // palette, helmet, armour bulk and build size.
+  const base: EnemyArtKind = e.kind === "katanaElite" ? "ashigaru"
+    : e.kind === "spearElite" ? "spear"
+    : e.kind === "bowElite" ? "bow" : e.kind;
   const ARMOR = c(pal.armor);
   const ARMOR_D = c(pal.armorD);
   const CLOTH = c(pal.cloth);
@@ -3040,11 +3489,12 @@ export function drawEnemyCanvas(ctx: Ctx, e: EnemyPose) {
   const SKIN = c("#e8b58c");
   const HAT = c(pal.hat);
   const ACCENT = c(pal.accent);
-  const ninja = e.kind === "ninja";
+  const ninja = base === "ninja";
 
   ctx.save();
   ctx.translate(e.cx, e.bottom);
-  ctx.scale(e.dir, 1);
+  const build = elite ? 1.05 : 1;
+  ctx.scale(e.dir * build, build);
 
   const dead = e.state === "dead";
   if (dead) {
@@ -3067,14 +3517,14 @@ export function drawEnemyCanvas(ctx: Ctx, e: EnemyPose) {
   const bob = moving
     ? -Math.abs(Math.cos(phase)) * (ninja ? 3 : 2)
     : Math.sin(e.time * 2 + e.cx) * 0.8;
-  const shake = e.windup && e.kind !== "gun" ? (Math.random() - 0.5) * 3 : 0;
+  const shake = e.windup && base !== "gun" ? (Math.random() - 0.5) * 3 : 0;
   ctx.translate(shake, 0);
 
   let lean = moving ? (ninja ? 0.16 : 0.08) : 0;
-  if (e.state === "windup") lean = e.kind === "bow" ? -0.05 : -0.16;
-  else if (e.state === "strike") lean = e.kind === "gun" ? -0.14 : 0.3;
+  if (e.state === "windup") lean = base === "bow" ? -0.05 : -0.16;
+  else if (e.state === "strike") lean = base === "gun" ? -0.14 : 0.3;
   else if (e.state === "stun") lean = -0.26;
-  else if (e.state === "recover") lean = e.kind === "gun" ? 0.04 : 0.12;
+  else if (e.state === "recover") lean = base === "gun" ? 0.04 : 0.12;
 
   const hipY = -36 + bob;
   const shoulderY = -57 + bob;
@@ -3090,10 +3540,10 @@ export function drawEnemyCanvas(ctx: Ctx, e: EnemyPose) {
     const lift = ninja ? 9 : 6;
     footF = [swing * amp, -Math.max(0, Math.cos(phase)) * lift];
     footB = [-swing * amp, -Math.max(0, -Math.cos(phase)) * lift];
-  } else if (e.state === "strike" && (e.kind === "ashigaru" || e.kind === "spear")) {
+  } else if (e.state === "strike" && (base === "ashigaru" || base === "spear")) {
     footF = [19, 0];
     footB = [-15, 0];
-  } else if (e.state === "windup" || e.kind === "bow" || e.kind === "gun") {
+  } else if (e.state === "windup" || base === "bow" || base === "gun") {
     footF = [11, 0];
     footB = [-11, 0];
   }
@@ -3103,25 +3553,39 @@ export function drawEnemyCanvas(ctx: Ctx, e: EnemyPose) {
   ctx.rotate(lean);
   ctx.translate(0, -hipY);
 
-  // --- Back gear: sashimono (spear), quiver (bow), powder flask (gun),
-  //     flowing scarf (ninja) ---
-  if (e.kind === "spear") {
-    limb(ctx, -9, hipY - 2, -13, shoulderY - 34, 3.4, c("#5d4023"));
-    const wave = Math.sin(e.time * 5 + e.cx) * 2.4;
+  // --- Back gear: sashimono (spear ELITE only — the big back flag is
+  //     his marker; the plain spear ashigaru carries none), quiver
+  //     (bow), powder flask (gun), flowing scarf (ninja) ---
+  if (e.kind === "spearElite") {
+    // Enlarged sashimono: pole top at shoulderY-46 (about 108px above
+    // the feet once the elite 1.05 build is applied, was ~91px), cloth
+    // about 29x26 local px (was ~18x20), crest radius 6.2 (was 4.6).
+    limb(ctx, -9, hipY - 2, -15, shoulderY - 46, 4.2, c("#5d4023"));
+    ctx.fillStyle = c("#d4a017");
+    ellipse(ctx, -15, shoulderY - 48, 3.4, 3.4);
+    ctx.fill();
+    ctx.strokeStyle = OUTLINE;
+    ctx.lineWidth = 1.3;
+    ctx.stroke();
+    const wave = Math.sin(e.time * 5 + e.cx) * 2.8;
     ctx.beginPath();
-    ctx.moveTo(-13, shoulderY - 34);
-    ctx.quadraticCurveTo(-30, shoulderY - 30 + wave, -31, shoulderY - 14 + wave);
-    ctx.quadraticCurveTo(-21, shoulderY - 17, -12, shoulderY - 15);
+    ctx.moveTo(-15, shoulderY - 46);
+    ctx.quadraticCurveTo(-38, shoulderY - 43 + wave, -44, shoulderY - 33 + wave * 1.3);
+    ctx.quadraticCurveTo(-46, shoulderY - 25 + wave, -43, shoulderY - 20 + wave);
+    ctx.quadraticCurveTo(-29, shoulderY - 23, -14, shoulderY - 21);
     ctx.closePath();
     ctx.fillStyle = c("#24406b");
     ctx.fill();
     ctx.strokeStyle = OUTLINE;
-    ctx.lineWidth = 1.6;
+    ctx.lineWidth = 1.8;
     ctx.stroke();
     ctx.fillStyle = c("#f4efe2");
-    ellipse(ctx, -21, shoulderY - 24 + wave * 0.6, 4.6, 4.6);
+    ellipse(ctx, -29, shoulderY - 33 + wave * 0.7, 6.2, 6.2);
     ctx.fill();
-  } else if (e.kind === "bow") {
+    ctx.fillStyle = c("#24406b");
+    ellipse(ctx, -29, shoulderY - 33 + wave * 0.7, 3.1, 3.1);
+    ctx.fill();
+  } else if (base === "bow") {
     ctx.save();
     ctx.translate(-11, shoulderY + 8);
     ctx.rotate(0.5);
@@ -3137,7 +3601,7 @@ export function drawEnemyCanvas(ctx: Ctx, e: EnemyPose) {
       poly(ctx, [[i * 4.4, -17], [i * 4.4 - 3.4, -23], [i * 4.4 + 1, -19]], c("#e88bb0"), false);
     }
     ctx.restore();
-  } else if (e.kind === "gun") {
+  } else if (base === "gun") {
     // Powder flask + bullet pouch at the back hip
     ellipse(ctx, -13, hipY + 2, 6, 8);
     ctx.fillStyle = c("#5d4023");
@@ -3164,10 +3628,10 @@ export function drawEnemyCanvas(ctx: Ctx, e: EnemyPose) {
   }
 
   // --- Back arm (weapon kinds grip with both hands; handled per weapon) ---
-  const twoHanded = e.kind === "spear" || e.kind === "gun";
+  const twoHanded = base === "spear" || base === "gun";
   if (!twoHanded) {
     let handB: [number, number] = [-6 - swing * 8, shoulderY + 22];
-    if (e.kind === "bow" && (e.state === "windup" || e.state === "strike")) {
+    if (base === "bow" && (e.state === "windup" || e.state === "strike")) {
       // Drawing hand pulls the string back to the cheek.
       const pull = e.state === "windup" ? 1 : 0.25;
       handB = [16 - pull * 22, shoulderY + 2];
@@ -3243,24 +3707,46 @@ export function drawEnemyCanvas(ctx: Ctx, e: EnemyPose) {
     limb(ctx, 0, 0, 9, 0, 4.6, c("#3c3f45"));
     ctx.restore();
   } else {
-    for (let i = 0; i < 3; i++) {
+    // Lamellar cuirass; elites wear it fuller (wider rows, an extra
+    // row of lacing dots) with a longer skirt of tassets.
+    const rows = elite ? 3 : 3;
+    for (let i = 0; i < rows; i++) {
       const py = shoulderY + 4 + i * 8.5;
       ctx.fillStyle = i % 2 === 0 ? ARMOR : ARMOR_D;
-      rr(ctx, -11.5, py, 24, 8, 2.5);
+      rr(ctx, elite ? -13 : -11.5, py, elite ? 27 : 24, 8, 2.5);
       ctx.fill();
       ctx.strokeStyle = "rgba(38,48,63,0.7)";
       ctx.lineWidth = 1.4;
       ctx.stroke();
       ctx.fillStyle = ACCENT;
       for (let d = 0; d < 4; d++) {
-        ellipse(ctx, -7 + d * 6, py + 4, 1.5, 1.5);
+        ellipse(ctx, -7 + d * 6, py + 4, elite ? 1.8 : 1.5, elite ? 1.8 : 1.5);
         ctx.fill();
       }
     }
     for (let i = 0; i < 3; i++) {
       const fx = -11 + i * 8;
-      poly(ctx, [[fx, hipY + 2], [fx + 8, hipY + 2], [fx + 9, hipY + 13], [fx - 1, hipY + 13]],
+      poly(ctx, [[fx, hipY + 2], [fx + 8, hipY + 2],
+        [fx + 9, hipY + (elite ? 17 : 13)], [fx - 1, hipY + (elite ? 17 : 13)]],
         i % 2 === 0 ? ARMOR_D : ARMOR);
+    }
+    if (elite) {
+      // Shoulder guards (sode): two layered plates hanging from each
+      // shoulder — the clearest armour tell at a glance.
+      for (const sx of [-13, 13]) {
+        for (let i = 0; i < 2; i++) {
+          const py = shoulderY + 1 + i * 7.5;
+          ctx.fillStyle = i % 2 === 0 ? ARMOR_D : ARMOR;
+          rr(ctx, sx - 6.5, py, 13, 7.5, 3);
+          ctx.fill();
+          ctx.strokeStyle = OUTLINE;
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
+        ctx.fillStyle = ACCENT;
+        ellipse(ctx, sx, shoulderY + 4.5, 1.7, 1.7);
+        ctx.fill();
+      }
     }
   }
   // Sash / obi
@@ -3283,7 +3769,7 @@ export function drawEnemyCanvas(ctx: Ctx, e: EnemyPose) {
     ctx.stroke();
   };
 
-  if (e.kind === "ashigaru") {
+  if (base === "ashigaru") {
     let bladeAng: number;
     let hand: [number, number];
     if (e.state === "windup") {
@@ -3333,11 +3819,15 @@ export function drawEnemyCanvas(ctx: Ctx, e: EnemyPose) {
     ctx.lineWidth = 4.2;
     ctx.lineCap = "round";
     ctx.stroke();
-  } else if (e.kind === "spear") {
+  } else if (base === "spear") {
     // Long yari: pulled back in windup, thrust far forward on strike.
+    // The elite's chained sweep instead winds the spear up to the
+    // side and whips it around in a wide horizontal arc.
     let ext = 6;
     let ang = -0.32 + swing * 0.05;
-    if (e.state === "windup") { ext = -20; ang = -0.1; }
+    if (e.sweep && e.state === "windup") { ext = -26; ang = 0.85; }
+    else if (e.sweep && e.state === "strike") { ext = 34; ang = -0.28; }
+    else if (e.state === "windup") { ext = -20; ang = -0.1; }
     else if (e.state === "strike") { ext = 52; ang = -0.02; }
     else if (e.state === "recover") { ext = 18; ang = 0.16; }
     else if (e.state === "stun") { ext = -6; ang = 0.55; }
@@ -3346,7 +3836,20 @@ export function drawEnemyCanvas(ctx: Ctx, e: EnemyPose) {
     const butt: [number, number] = [gripB[0] - Math.cos(ang) * 34, gripB[1] - Math.sin(ang) * 34];
     const tipBase: [number, number] = [gripF[0] + Math.cos(ang) * 74, gripF[1] + Math.sin(ang) * 74];
     const tip: [number, number] = [tipBase[0] + Math.cos(ang) * 24, tipBase[1] + Math.sin(ang) * 24];
-    if (e.state === "strike") {
+    if (e.sweep && e.state === "strike") {
+      // Sweep arc around the body (covers front and behind)
+      ctx.beginPath();
+      ctx.arc(shoulder[0], shoulder[1] + 6, 96, -2.6, 0.5);
+      ctx.strokeStyle = "rgba(200,228,255,0.8)";
+      ctx.lineWidth = 9;
+      ctx.lineCap = "round";
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(shoulder[0], shoulder[1] + 6, 112, -2.2, 0.35);
+      ctx.strokeStyle = "rgba(140,190,240,0.45)";
+      ctx.lineWidth = 6;
+      ctx.stroke();
+    } else if (e.state === "strike") {
       // Thrust speed lines
       ctx.strokeStyle = "rgba(200,228,255,0.75)";
       ctx.lineWidth = 3;
@@ -3377,7 +3880,7 @@ export function drawEnemyCanvas(ctx: Ctx, e: EnemyPose) {
     handCircle(gripB);
     limb(ctx, shoulder[0], shoulder[1], gripF[0], gripF[1], 11, c(pal.sleeve));
     handCircle(gripF);
-  } else if (e.kind === "bow") {
+  } else if (base === "bow") {
     // Tall yumi held out front; string drawn to the cheek in windup.
     const bowX = shoulder[0] + 21;
     const bowTop: [number, number] = [bowX - 3, shoulderY - 44];
@@ -3407,15 +3910,13 @@ export function drawEnemyCanvas(ctx: Ctx, e: EnemyPose) {
     ctx.lineTo(stringMid[0], stringMid[1]);
     ctx.lineTo(bowBot[0], bowBot[1]);
     ctx.stroke();
-    // Nocked arrow while drawing
+    // Nocked arrow while drawing: the exact same arrow that flies
+    // (drawArrowCanvas), tail resting on the drawn string.
     if (e.state === "windup") {
-      limb(ctx, stringMid[0], stringMid[1], bowX + 34, shoulderY + 1, 3, c("#8a5f30"));
-      ctx.fillStyle = e.flash ? "#ffffff" : "#dfe7ee";
-      poly(ctx, [[bowX + 44, shoulderY + 1], [bowX + 33, shoulderY - 3], [bowX + 33, shoulderY + 5]],
-        e.flash ? "#ffffff" : "#dfe7ee", false);
-      ctx.fillStyle = c("#e88bb0");
-      poly(ctx, [[stringMid[0] + 2, stringMid[1]], [stringMid[0] - 6, stringMid[1] - 5], [stringMid[0] + 8, stringMid[1] - 2]],
-        c("#e88bb0"), false);
+      ctx.save();
+      ctx.translate(stringMid[0] + 35, stringMid[1]);
+      drawArrowCanvas(ctx, { flash: e.flash });
+      ctx.restore();
     }
     // Front arm holds the grip; relaxed carry when not aiming
     const grip: [number, number] = aiming
@@ -3423,7 +3924,7 @@ export function drawEnemyCanvas(ctx: Ctx, e: EnemyPose) {
       : [shoulder[0] + 13 - swing * 6, shoulder[1] + 20];
     limb(ctx, shoulder[0], shoulder[1], grip[0], grip[1], 11, c(pal.sleeve));
     handCircle(grip);
-  } else if (e.kind === "gun") {
+  } else if (base === "gun") {
     // Tanegashima matchlock: aimed in windup, recoil on strike,
     // ramrod work while reloading.
     const aiming = e.state === "windup" || e.state === "strike";
@@ -3502,24 +4003,13 @@ export function drawEnemyCanvas(ctx: Ctx, e: EnemyPose) {
     limb(ctx, shoulder[0], shoulder[1], hand[0], hand[1], 10.5, c(pal.sleeve));
     handCircle(hand);
     if (e.state === "windup" || e.state === "patrol" || e.state === "chase") {
-      // Held shuriken glinting between the fingers
+      // Held shuriken between the fingers: same outlined design as the
+      // flying one (drawShurikenCanvas), drawn over the hand so the
+      // whole star — points and outline — stays readable.
       ctx.save();
       ctx.translate(hand[0] + 3, hand[1] - 4);
       ctx.rotate(e.time * 2.4);
-      ctx.fillStyle = e.flash ? "#ffffff" : "#cfd8e2";
-      ctx.strokeStyle = OUTLINE;
-      ctx.lineWidth = 1.2;
-      ctx.beginPath();
-      for (let i = 0; i < 4; i++) {
-        const a = (i / 4) * Math.PI * 2;
-        const a2 = a + Math.PI / 4;
-        const tx = Math.cos(a) * 9, ty = Math.sin(a) * 9;
-        if (i === 0) ctx.moveTo(tx, ty); else ctx.lineTo(tx, ty);
-        ctx.lineTo(Math.cos(a2) * 3.4, Math.sin(a2) * 3.4);
-      }
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
+      drawShurikenCanvas(ctx, 12.5, { flash: e.flash });
       ctx.restore();
     }
     if (e.state === "strike") {
@@ -3630,6 +4120,77 @@ export function drawEnemyCanvas(ctx: Ctx, e: EnemyPose) {
       ctx.lineTo(headX + 11.5, headY + 8.6);
       ctx.stroke();
     }
+    if (elite) {
+      // Plain iron helmet (tetsu-kabuto): a low riveted dome with a
+      // short peak and a flared neck guard (shikoro). Deliberately
+      // no maedate crest or other showy fitting — a working
+      // soldier's helmet, distinct from the base kind's jingasa.
+      // Neck guard first (behind the jaw line)
+      ctx.beginPath();
+      ctx.moveTo(headX - 14, headY - 4);
+      ctx.quadraticCurveTo(headX - 17, headY + 8, headX - 13, headY + 14);
+      ctx.quadraticCurveTo(headX - 4, headY + 10, headX - 5, headY - 2);
+      ctx.closePath();
+      ctx.fillStyle = c(pal.hatD);
+      ctx.fill();
+      ctx.strokeStyle = OUTLINE;
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+      ctx.strokeStyle = "rgba(20,24,30,0.55)";
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.moveTo(headX - 15.5, headY + 3);
+      ctx.quadraticCurveTo(headX - 10, headY + 6, headX - 5.5, headY + 4);
+      ctx.stroke();
+      // Dome
+      ctx.beginPath();
+      ctx.moveTo(headX - 14.5, headY - 3);
+      ctx.quadraticCurveTo(headX - 13, headY - 19, headX, headY - 20.5);
+      ctx.quadraticCurveTo(headX + 13, headY - 19, headX + 14.5, headY - 3);
+      ctx.quadraticCurveTo(headX, headY + 1.5, headX - 14.5, headY - 3);
+      ctx.closePath();
+      const hg = ctx.createLinearGradient(headX - 14, 0, headX + 14, 0);
+      hg.addColorStop(0, c(pal.hatD));
+      hg.addColorStop(0.45, HAT);
+      hg.addColorStop(1, c(pal.hatD));
+      ctx.fillStyle = hg;
+      ctx.fill();
+      ctx.strokeStyle = OUTLINE;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      // Plate seams + rivets (plain, no crest)
+      ctx.strokeStyle = "rgba(18,22,28,0.5)";
+      ctx.lineWidth = 1.3;
+      for (const off of [-8, 0, 8]) {
+        ctx.beginPath();
+        ctx.moveTo(headX + off * 0.35, headY - 19.5 + Math.abs(off) * 0.22);
+        ctx.quadraticCurveTo(headX + off, headY - 11, headX + off * 1.35, headY - 3.5);
+        ctx.stroke();
+      }
+      ctx.fillStyle = c("#9aa4ae");
+      for (const off of [-10, -5, 0, 5, 10]) {
+        ellipse(ctx, headX + off, headY - 5.2 + Math.abs(off) * 0.1, 1.25, 1.25);
+        ctx.fill();
+      }
+      // Short peak over the brow
+      ctx.beginPath();
+      ctx.moveTo(headX + 6, headY - 5.5);
+      ctx.quadraticCurveTo(headX + 16, headY - 6.5, headX + 19, headY - 3);
+      ctx.quadraticCurveTo(headX + 12, headY - 1.8, headX + 6, headY - 2.4);
+      ctx.closePath();
+      ctx.fillStyle = c(pal.hatD);
+      ctx.fill();
+      ctx.strokeStyle = OUTLINE;
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+      // Chin cord
+      ctx.strokeStyle = c("#8a4a3a");
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(headX - 11, headY - 2);
+      ctx.quadraticCurveTo(headX + 2, headY + 13, headX + 12, headY - 2);
+      ctx.stroke();
+    } else {
     // Jingasa (conical hat), tinted per kind
     ctx.beginPath();
     ctx.moveTo(headX - 24, headY - 6);
@@ -3659,6 +4220,7 @@ export function drawEnemyCanvas(ctx: Ctx, e: EnemyPose) {
     ctx.moveTo(headX - 10, headY - 4);
     ctx.quadraticCurveTo(headX + 2, headY + 13, headX + 12, headY - 3);
     ctx.stroke();
+    }
   }
 
   ctx.restore(); // lean
@@ -4506,16 +5068,15 @@ export function drawWoodFloorCanvas(ctx: Ctx, x: number, y: number, w: number, h
 
 /**
  * Dynamic platform: falling floors are cracked pale planks (shake offset
- * and ghost respawn handled by the caller via state), moving floors are
- * sturdy planks on a gear-and-rope mechanism.
+ * handled by the caller; a fallen floor never respawns during the run),
+ * moving floors are sturdy planks on a gear-and-rope mechanism.
  */
 export function drawDynPlatformCanvas(
   ctx: Ctx, x: number, y: number, w: number,
-  kind: "falling" | "moving", state: string, time: number,
+  kind: "falling" | "moving", time: number,
 ) {
   ctx.save();
   ctx.translate(x, y);
-  if (state === "ghost") ctx.globalAlpha = 0.32;
   if (kind === "moving") {
     // Ropes up to the ceiling + side gears turning with travel
     ctx.strokeStyle = "rgba(160,128,84,0.9)";
@@ -4717,6 +5278,106 @@ export function drawGoalGateCanvas(
   ctx.font = "bold 16px 'Hiragino Mincho ProN', 'Yu Mincho', serif";
   ctx.textAlign = "center";
   ctx.fillText(open01 > 0.6 ? "ゴール" : "門", gx, y0 + 46);
+  ctx.restore();
+}
+
+/**
+ * Glowing-ground goal （野戦・竹林， 2026-12-31): no gate — the ground
+ * at the goal point itself glows. A pulsing golden light pool spreads
+ * over the surface, ripple rings expand from the centre, a soft light
+ * pillar rises so the spot reads from a distance, and sparkles drift
+ * up through it. The clear zone is unchanged (see game.ts).
+ */
+export function drawGoalGlowCanvas(
+  ctx: Ctx, gx: number, gy: number, time: number,
+) {
+  const pulse = 0.5 + Math.sin(time * 3.4) * 0.5;
+  ctx.save();
+  // Light pillar: soft trapezoid fading upward, wider at the ground.
+  const pillarH = 196;
+  const pillar = ctx.createLinearGradient(0, gy - pillarH, 0, gy);
+  pillar.addColorStop(0, "rgba(255,232,160,0)");
+  pillar.addColorStop(0.55, `rgba(255,222,130,${0.1 + pulse * 0.07})`);
+  pillar.addColorStop(1, `rgba(255,205,92,${0.3 + pulse * 0.14})`);
+  ctx.fillStyle = pillar;
+  ctx.beginPath();
+  ctx.moveTo(gx - 26, gy - pillarH);
+  ctx.lineTo(gx + 26, gy - pillarH);
+  ctx.lineTo(gx + 62, gy);
+  ctx.lineTo(gx - 62, gy);
+  ctx.closePath();
+  ctx.fill();
+  // Bright core of the pillar.
+  const core = ctx.createLinearGradient(0, gy - pillarH, 0, gy);
+  core.addColorStop(0, "rgba(255,246,210,0)");
+  core.addColorStop(1, `rgba(255,240,190,${0.28 + pulse * 0.16})`);
+  ctx.fillStyle = core;
+  ctx.beginPath();
+  ctx.moveTo(gx - 9, gy - pillarH);
+  ctx.lineTo(gx + 9, gy - pillarH);
+  ctx.lineTo(gx + 24, gy);
+  ctx.lineTo(gx - 24, gy);
+  ctx.closePath();
+  ctx.fill();
+  // Glowing pool on the ground surface (ellipse in side view, so the
+  // light spills a little down the face of the ground).
+  ctx.save();
+  ctx.translate(gx, gy + 5);
+  ctx.scale(1, 0.24);
+  const pool = ctx.createRadialGradient(0, 0, 4, 0, 0, 96);
+  pool.addColorStop(0, `rgba(255,248,214,${0.95})`);
+  pool.addColorStop(0.35, `rgba(255,226,130,${0.78 + pulse * 0.14})`);
+  pool.addColorStop(0.72, `rgba(255,196,80,${0.42 + pulse * 0.16})`);
+  pool.addColorStop(1, "rgba(255,180,70,0)");
+  ctx.fillStyle = pool;
+  ellipse(ctx, 0, 0, 96, 96);
+  ctx.fill();
+  ctx.restore();
+  // Expanding ripple rings on the surface.
+  for (let i = 0; i < 3; i++) {
+    const t = ((time * 0.55 + i / 3) % 1);
+    ctx.strokeStyle = `rgba(255,236,170,${(1 - t) * 0.75})`;
+    ctx.lineWidth = 2.6 - t * 1.4;
+    ellipse(ctx, gx, gy + 5, 18 + t * 78, (18 + t * 78) * 0.24);
+    ctx.stroke();
+  }
+  // Hot bright strip right on the surface line.
+  const strip = ctx.createLinearGradient(gx - 78, 0, gx + 78, 0);
+  strip.addColorStop(0, "rgba(255,220,120,0)");
+  strip.addColorStop(0.5, `rgba(255,250,224,${0.85 + pulse * 0.15})`);
+  strip.addColorStop(1, "rgba(255,220,120,0)");
+  ctx.fillStyle = strip;
+  ctx.fillRect(gx - 78, gy - 2.5, 156, 5);
+  // Sparkles rising through the pillar.
+  for (let i = 0; i < 14; i++) {
+    const rise = ((time * (26 + hash(i, 41) * 22) + hash(i, 43) * 180) % 180);
+    const sx = gx + (hash(i, 47) - 0.5) * 84 * (1 - rise / 260)
+      + Math.sin(time * 2.2 + i * 1.9) * 4;
+    const sy = gy - 6 - rise;
+    const fade = Math.sin((rise / 180) * Math.PI);
+    const r = 1.8 + hash(i, 53) * 2.2;
+    ctx.fillStyle = `rgba(255,246,205,${fade * (0.55 + pulse * 0.4)})`;
+    ctx.beginPath();
+    ctx.moveTo(sx, sy - r * 1.9);
+    ctx.lineTo(sx + r * 0.55, sy - r * 0.55);
+    ctx.lineTo(sx + r * 1.9, sy);
+    ctx.lineTo(sx + r * 0.55, sy + r * 0.55);
+    ctx.lineTo(sx, sy + r * 1.9);
+    ctx.lineTo(sx - r * 0.55, sy + r * 0.55);
+    ctx.lineTo(sx - r * 1.9, sy);
+    ctx.lineTo(sx - r * 0.55, sy - r * 0.55);
+    ctx.closePath();
+    ctx.fill();
+  }
+  // Floating label so the glowing spot reads as the goal at a glance.
+  const bobY = gy - pillarH - 8 + Math.sin(time * 2.1) * 3;
+  ctx.font = "bold 19px 'Hiragino Mincho ProN', 'Yu Mincho', serif";
+  ctx.textAlign = "center";
+  ctx.lineWidth = 4.5;
+  ctx.strokeStyle = "rgba(90,58,10,0.85)";
+  ctx.strokeText("ゴール", gx, bobY);
+  ctx.fillStyle = "#ffe9a8";
+  ctx.fillText("ゴール", gx, bobY);
   ctx.restore();
 }
 

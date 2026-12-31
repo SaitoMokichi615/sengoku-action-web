@@ -123,8 +123,7 @@
 // hard cut. Switching tracks crossfades the same way. Volume follows
 // the saved settings (master x BGM volume, mute, pause ducking).
 // Standalone edition: tracks are plain files under assets/media/ next
-// to index.html (not bundled), so the build works before they are
-// uploaded; a missing track just stays silent.
+// to index.html (not bundled), so the build never touches the mp3s.
 const titleUrl = "assets/media/bgm-title.mp3";
 const stage1Url = "assets/media/bgm-stage1.mp3";
 const stage2Url = "assets/media/bgm-stage2.mp3";
@@ -140,7 +139,8 @@ export type BgmKey = "title" | "stage1" | "stage2" | "stage3" | "stage4" | "stag
 export type BgmStatus = "idle" | "loading" | "blocked" | "playing";
 
 /** Custom stages reuse the BGM of the preset stage with the same theme. */
-export const BGM_FOR_THEME: Record<"town" | "bamboo" | "castle" | "karakuri" | "tenshu", BgmKey> = {
+export const BGM_FOR_THEME: Record<"field" | "town" | "bamboo" | "castle" | "karakuri" | "tenshu", BgmKey> = {
+  field: "stage1",
   town: "stage1",
   bamboo: "stage2",
   karakuri: "stage3",

@@ -1,25 +1,28 @@
 // Sengoku 2D side-scrolling action — prototype stage engine.
-// Fixed-timestep physics, tile/AABB collision, katana 3-stage combo,
+// Fixed-timestep physics, tile/AABB collision, levelled weapon forms,
 // ashigaru AI. Enemy kinds and weapons are registries so future additions
-// (spear/gun/bomb, ninja, boss...) slot in without restructuring.
+// slot in without restructuring.
 import { PIXEL_SPRITES, type PixelRect } from "./sprites";
 // Standalone edition: the pixel atlas is a plain file under
-// assets/media/ next to index.html (not bundled). Sprite mode is
-// shelved (always Canvas版）, so it is not loaded in normal play; if
-// sprite mode is ever re-enabled and the file is missing, drawing
-// falls back to the canvas art.
+// assets/media/ next to index.html (not bundled). Canvas mode is
+// always used (the sprite-mode toggle is shelved), so it is only
+// fetched if sprite mode is ever re-enabled.
 const pixelAtlasUrl = "assets/media/pixel-atlas.png";
 import {
+  ARROW_HEAD_BASE, drawArrowCanvas,
   drawBarrelCanvas, drawBossCanvas, drawCanvasBackground, drawCastle,
   drawCrateCanvas, drawDecorCanvas, drawDynPlatformCanvas, drawEnemyCanvas,
-  drawDropSpikeCanvas, drawGoalGateCanvas, drawGroundCanvas, drawHanzoCanvas,
+  drawDropSpikeCanvas, drawGoalGateCanvas, drawGoalGlowCanvas,
+  drawGroundCanvas, drawHanzoCanvas,
   drawItemCanvas, drawPopSpikeCanvas, drawTrapCrateOverlay,
   drawKiteNinjaCanvas,
-  drawPlatformCanvas, drawPlayerCanvas, drawRoofCanvas, drawSpikesCanvas,
+  drawPlatformCanvas, drawPlayerCanvas, drawRoofCanvas, drawShurikenCanvas,
+  drawSpikesCanvas,
   drawTatamiCanvas, drawWallCanvas, drawWaterCanvas, drawWoodFloorCanvas,
 } from "./canvasArt";
 import {
-  GROUND_Y, TILE, VIEW_H, VIEW_W, presetStage, slopeGradient, slopeSurfaceY,
+  GROUND_Y, POP_SPIKE_DEFAULT_LENGTH_TILES, POP_SPIKE_DEFAULT_PERIOD_SEC,
+  TILE, VIEW_H, VIEW_W, presetStage, slopeGradient, slopeSurfaceY,
   type DropSpikeDef, type DynPlatformDef, type EnemyKind, type ItemKind,
   type PopSpikeDef, type Solid, type StageDef,
 } from "./stages";
@@ -71,27 +74,62 @@ export interface HudState {
 }
 
 // --- Weapon registry -------------------------------------------------------
-// katana: 3-stage combo. spear: thrust → sweep (long reach, slower).
-// gun: aim → fire → recoil, 1.6s reload, dmg 4. bomb: lobbed AoE, dmg 5,
-// 2.2s cooldown, no self-damage. Ammo is unlimited; reload/cooldown balance.
+// Katana form grows by koban power level (weaponCombo slices this Lv3
+// form to the level's prefix):
+//   Lv0 振り下ろし -> 振り上げ -> 突き
+//   Lv1 ... -> 切り上げ (small leap)
+//   Lv2 ... -> 切りおろし (dive + forward sword wave), reflect unlocks
+//   Lv3 ... -> 居合 (forward dash slash)
+// Spear form also grows by level (weaponCombo builds it):
+//   Lv0-1 突き -> 薙ぎ払い
+//   Lv2   三連突き (three quick thrusts) -> 薙ぎ払い
+//   Lv3   三連突き -> 薙ぎ払い -> 突進 (spinning rush, hits behind too)
+// Gun: aim -> fire ->
+// recoil, 1.6s reload, dmg 4. Bomb: lobbed AoE, dmg 5, 2.2s cooldown,
+// no self-damage. Ammo is unlimited; reload/cooldown balance. Holding
+// the attack button repeats every weapon's form (gun / bomb wait out
+// their reload / cooldown silently between shots).
+export type KatanaMoveKind = "down" | "up" | "thrust" | "rising" | "slam" | "iai";
+export type SpearMoveKind = "spearThrust" | "spearSweep" | "spearRush";
 export interface WeaponStage {
   dur: number; hitAt: number; range: number; dmg: number; knock: number; lunge: number;
+  /** Katana move flavour: drives the drawn arc, the vertical hit band
+   *  and the scripted body movement （切り上げ leap / 切りおろし dive /
+   *  居合 dash). */
+  kind?: KatanaMoveKind;
+  /** Spear move flavour: thrust / sweep / spinning rush. Stage
+   *  indices shift as the form grows, so spear logic keys off this,
+   *  never off the stage number. */
+  spearKind?: SpearMoveKind;
+  /** Move name for the HUD combo label. */
+  name?: string;
 }
 export const WEAPONS: Record<WeaponKind, { name: string; combo: WeaponStage[] }> = {
   katana: {
     name: "刀",
     combo: [
-      { dur: 0.3, hitAt: 0.08, range: 84, dmg: 1, knock: 190, lunge: 60 },
-      { dur: 0.3, hitAt: 0.08, range: 88, dmg: 1, knock: 230, lunge: 80 },
-      { dur: 0.44, hitAt: 0.12, range: 98, dmg: 2, knock: 460, lunge: 170 },
+      { dur: 0.28, hitAt: 0.075, range: 84, dmg: 1, knock: 190, lunge: 60, kind: "down", name: "振り下ろし" },
+      { dur: 0.28, hitAt: 0.075, range: 88, dmg: 1, knock: 230, lunge: 75, kind: "up", name: "振り上げ" },
+      // 突き is the Lv0 finisher and stays third as later moves append;
+      // reach / knock / lunge scale by level (KATANA_THRUST).
+      { dur: 0.34, hitAt: 0.09, range: 138, dmg: 2, knock: 380, lunge: 215, kind: "thrust", name: "突き" },
+      { dur: 0.38, hitAt: 0.11, range: 98, dmg: 1, knock: 320, lunge: 95, kind: "rising", name: "切り上げ" },
+      // hitAt is the dive-start / earliest landing hit; the blow (and
+      // the sword wave) actually lands when the dive reaches the floor.
+      { dur: 0.46, hitAt: 0.24, range: 104, dmg: 2, knock: 480, lunge: 120, kind: "slam", name: "切りおろし" },
+      // 居合: the hit is continuous through the dash (each enemy / the
+      // boss once), so hitAt only marks where the blade comes out.
+      { dur: 0.42, hitAt: 0.05, range: 92, dmg: 3, knock: 560, lunge: 920, kind: "iai", name: "居合" },
     ],
   },
   spear: {
     name: "槍",
-    // 1段目 突き（リーチ150）→ 2段目 薙ぎ払い（広範囲・吹き飛ばし）
+    // Base (Lv0) form: 突き（リーチ152）→ 薙ぎ払い（リーチ146・上下に
+    // 広い判定）. Lv2+ forms are built in weaponCombo （三連突き /
+    // 突進）; this stays the Lv0-1 reference.
     combo: [
-      { dur: 0.42, hitAt: 0.15, range: 152, dmg: 2, knock: 270, lunge: 95 },
-      { dur: 0.5, hitAt: 0.17, range: 132, dmg: 2, knock: 440, lunge: 70 },
+      { dur: 0.42, hitAt: 0.15, range: 152, dmg: 2, knock: 270, lunge: 95, spearKind: "spearThrust", name: "突き" },
+      { dur: 0.5, hitAt: 0.17, range: 146, dmg: 2, knock: 440, lunge: 70, spearKind: "spearSweep", name: "薙ぎ払い" },
     ],
   },
   gun: {
@@ -112,11 +150,35 @@ export const WEAPONS: Record<WeaponKind, { name: string; combo: WeaponStage[] }>
  * drop the level back down. (Old rule, removed 2026-12-30: a hit
  * scattered 3 koban — with 3 or fewer held that zeroed the count, and
  * reset() zeroed it again at every stage start.)
- * - 刀: combo grows 3 -> 4 -> 5 -> 6 stages
- * - 槍: reach +22px per level (thrust 152->218, sweep 132->198)
+ * - 刀 (reworked 2026-12-30): the form itself grows by level —
+ *   Lv0 振り下ろし -> 振り上げ -> 突き (3 stages), Lv1 appends
+ *   切り上げ (small leap), Lv2 appends 切りおろし (dive + forward
+ *   sword wave) and unlocks batting arrows / shuriken back
+ *   （はじき返し, dmg 2; at Lv0-1 the katana only cuts them down),
+ *   Lv3 appends 居合 (forward dash slash, KATANA_IAI). Every stage
+ *   also gets faster (dur/hitAt x0.94 / x0.86 / x0.78 / x0.70) and
+ *   the thrust reach grows 138 -> 150 -> 162 -> 174px. Full-form
+ *   melee damage is 4 -> 5 -> 7 -> 10 (plus the wave's 2 from Lv2)
+ *   over about 0.85 -> 1.10 -> 1.36 -> 1.51s.
+ * - 槍 (reworked 2026-12-31): reach +22px per level (thrust
+ *   152->218, sweep 146->212) at every level, and the form grows —
+ *   Lv0-1 突き (dmg 2) -> 薙ぎ払い (dmg 2), 0.92s, total dmg 4.
+ *   Lv2 replaces the single thrust with 三連突き: three quick
+ *   thrusts (0.24/0.24/0.30s, dmg 1/1/2, the third drives in
+ *   harder) -> 薙ぎ払い, 1.28s, total dmg 6. Lv3 appends 突進
+ *   (SPEAR_RUSH): a spinning rush that hits in front AND behind,
+ *   1.90s for the full form, total dmg 9. The spear never bats
+ *   arrows / shuriken back （はじき返しなし): every form, the rush's
+ *   rear hit box included, only cuts them down （斬り落とし）.
  * - 鉄砲: Lv1 reload 1.6s->1.15s, Lv2 3-pellet scatter, Lv3 reload
  *   0.8s + 5-pellet scatter
- * - 爆弾: throws 1 -> 2 -> 3 -> 4 bombs in a fan
+ * - 爆弾 (reworked 2026-12-30): Lv0 standard (1 bomb, radius 118,
+ *   one blast of 5). Lv1 widens the blast (radius 150, still 1 bomb
+ *   / 1 blast). Lv2 doubles the blasts (the same bomb bursts again
+ *   0.4s later for 3, radius stays 150). Lv3 throws 2 bombs at once,
+ *   each keeping the Lv1 radius and Lv2 double blast. Cooldown 2.2s
+ *   and no self-damage at every level; the drawn bomb size still
+ *   grows per level (see bombVisualScaleFor).
  */
 export const POWER_THRESHOLDS = [8, 18, 30] as const;
 export const POWER_MAX_LEVEL = POWER_THRESHOLDS.length;
@@ -125,18 +187,122 @@ export function powerLevelFor(koban: number): number {
   for (const t of POWER_THRESHOLDS) if (koban >= t) lv++;
   return lv;
 }
-const KATANA_EXTRA: WeaponStage[] = [
-  { dur: 0.3, hitAt: 0.08, range: 104, dmg: 2, knock: 360, lunge: 110 },
-  { dur: 0.38, hitAt: 0.11, range: 112, dmg: 3, knock: 520, lunge: 150 },
-  { dur: 0.42, hitAt: 0.12, range: 124, dmg: 3, knock: 640, lunge: 190 },
-];
+/** Power level at which the katana starts batting arrows / shuriken
+ *  back （はじき返し） instead of merely cutting them down. The spear
+ *  only ever cuts them down, at every level. */
+export const KATANA_REFLECT_LEVEL = 2;
+/** 居合 (Lv3 katana finisher): a forward dash slash. The dash runs at
+ *  dashSpeed for the first dashFraction of the (speed-scaled) stage —
+ *  0.42s x0.70 x0.72 = 0.21s, about 195px — then the recovery slide
+ *  adds roughly 15px, for about 205px of travel in total. Damage 3,
+ *  each enemy / the boss hit once as the blade passes. The player is
+ *  invincible only while the dash itself is running (not in recovery,
+ *  and falling into water / a hole still kills). */
+export const KATANA_IAI = {
+  dashSpeed: 920, dashFraction: 0.72, dmg: 3, range: 92, knock: 560,
+} as const;
+/** 突進 (Lv3 spear finisher): the player rushes forward while
+ *  spinning the spear three full turns around the body, so the hit
+ *  box covers BOTH sides (centre +/- range, head-88px to feet+18px)
+ *  for the whole dash — enemies behind are hit and knocked away
+ *  from the player, just like those in front. The dash runs at
+ *  dashSpeed for dashDur (600 x 0.40s = 240px, ~250px with frame
+ *  quantisation) and the recovery slide adds roughly 18px, about
+ *  270px of travel in total; the
+ *  remaining ~0.22s of the stage is recovery. Damage 3, each enemy
+ *  / the boss hit once as the spin passes. Invincible only while
+ *  the dash itself is running (not in recovery, and falling into
+ *  water / a hole still kills), like 居合. The spin radius is fixed
+ *  at 124px (the drawn spear tip orbits at that radius); the +22px
+ *  per level reach growth applies to the thrusts and the sweep. */
+export const SPEAR_RUSH = {
+  dashSpeed: 600, dashDur: 0.4, spins: 3, dmg: 3, range: 124, knock: 520,
+} as const;
+/** Katana stage-duration multiplier per power level (attack speed):
+ *  x0.94 / x0.86 / x0.78 / x0.70, i.e. the base combo is 6% quicker
+ *  than the original and Lv3 stages take 30% less time. */
+export function katanaSpeedScaleFor(level: number): number {
+  return [0.94, 0.86, 0.78, 0.7][Math.min(Math.max(level, 0), 3)] ?? 0.94;
+}
+/** Katana thrust （突き, third move) per power level: reach / knockback /
+ *  lunge. Damage stays 2; the thrust trades the slashes' wide arcs
+ *  for reach and forward drive. */
+export const KATANA_THRUST = [
+  { range: 138, knock: 380, lunge: 215 },
+  { range: 150, knock: 420, lunge: 235 },
+  { range: 162, knock: 460, lunge: 255 },
+  { range: 174, knock: 520, lunge: 275 },
+] as const;
 /** Combo stages for a weapon at a koban power level. */
 export function weaponCombo(weapon: WeaponKind, level: number): WeaponStage[] {
   const base = WEAPONS[weapon].combo;
-  if (weapon === "katana") return base.concat(KATANA_EXTRA.slice(0, level));
-  if (weapon === "spear")
-    return base.map((st) => ({ ...st, range: st.range + level * 22 }));
+  if (weapon === "katana") {
+    const lv = Math.min(Math.max(level, 0), 3);
+    const scale = katanaSpeedScaleFor(lv);
+    // The Lv3 form sliced to this level's prefix: Lv0 ends at the
+    // thrust, Lv1 at 切り上げ, Lv2 at 切りおろし, Lv3 adds 居合.
+    // Prefix slicing keeps stage indices stable if a koban pickup
+    // levels the player up mid-combo (the new move simply appends).
+    const stages = base.slice(0, 3 + lv);
+    const thrust = KATANA_THRUST[lv] ?? KATANA_THRUST[0];
+    return stages.map((st) => {
+      const scaled = { ...st, dur: st.dur * scale, hitAt: st.hitAt * scale };
+      if (st.kind !== "thrust") return scaled;
+      return {
+        ...scaled, dmg: 2,
+        range: thrust.range, knock: thrust.knock, lunge: thrust.lunge,
+        hitAt: scaled.hitAt * 0.85,
+      };
+    });
+  }
+  if (weapon === "spear") {
+    const lv = Math.min(Math.max(level, 0), 3);
+    const reach = lv * 22;
+    const sweep: WeaponStage = {
+      dur: 0.5, hitAt: 0.17, range: 146 + reach, dmg: 2, knock: 440,
+      lunge: 70, spearKind: "spearSweep", name: "薙ぎ払い",
+    };
+    if (lv < 2) {
+      return [
+        { dur: 0.42, hitAt: 0.15, range: 152 + reach, dmg: 2, knock: 270, lunge: 95, spearKind: "spearThrust", name: "突き" },
+        sweep,
+      ];
+    }
+    // 三連突き: two quick pokes (dmg 1) and a driving third thrust
+    // (dmg 2, deeper lunge / knockback), each at full thrust reach.
+    const form: WeaponStage[] = [
+      { dur: 0.24, hitAt: 0.08, range: 152 + reach, dmg: 1, knock: 180, lunge: 70, spearKind: "spearThrust", name: "三連突き・一" },
+      { dur: 0.24, hitAt: 0.08, range: 152 + reach, dmg: 1, knock: 200, lunge: 70, spearKind: "spearThrust", name: "三連突き・二" },
+      { dur: 0.3, hitAt: 0.1, range: 152 + reach, dmg: 2, knock: 380, lunge: 110, spearKind: "spearThrust", name: "三連突き・三" },
+      sweep,
+    ];
+    if (lv >= 3) {
+      form.push({
+        dur: 0.62, hitAt: 0.04, range: SPEAR_RUSH.range, dmg: SPEAR_RUSH.dmg,
+        knock: SPEAR_RUSH.knock, lunge: SPEAR_RUSH.dashSpeed,
+        spearKind: "spearRush", name: "突進",
+      });
+    }
+    return form;
+  }
+  if (weapon === "bomb")
+    return base.map((st) => ({ ...st, range: bombRadiusFor(level) }));
   return base;
+}
+/** Katana move names at a power level, in form order (HUD / help). */
+export function katanaFormNames(level: number): string[] {
+  return weaponCombo("katana", level).map((st) => st.name ?? "");
+}
+/** Spear form names at a power level (HUD / help), with the three
+ *  thrusts of 三連突き collapsed into one entry. */
+export function spearFormNames(level: number): string[] {
+  const names: string[] = [];
+  for (const st of weaponCombo("spear", level)) {
+    const name = st.spearKind === "spearThrust" && level >= 2
+      ? "三連突き" : (st.name ?? "");
+    if (names[names.length - 1] !== name) names.push(name);
+  }
+  return names;
 }
 /** Matchlock reload seconds at a power level. */
 export function gunReloadFor(level: number): number {
@@ -153,9 +319,78 @@ export function gunPelletsFor(level: number): { angle: number; dmg: number }[] {
     return [{ angle: -0.075, dmg: 2 }, { angle: 0, dmg: 4 }, { angle: 0.075, dmg: 2 }];
   return [{ angle: 0, dmg: 4 }];
 }
-/** Bombs thrown at once at a power level. */
+/** Blast radius (px) per power level: Lv1 widens 118 -> 150 and the
+ *  wider blast is inherited by Lv2 / Lv3. Bosses get +26px of grace. */
+export const BOMB_RADII = [118, 150, 150, 150] as const;
+/** Bombs thrown simultaneously per power level: only Lv3 throws 2. */
 export function bombCountFor(level: number): number {
-  return 1 + Math.min(level, 3);
+  return level >= 3 ? 2 : 1;
+}
+export function bombRadiusFor(level: number): number {
+  return BOMB_RADII[Math.min(Math.max(level, 0), 3)] ?? BOMB_RADII[0];
+}
+/** Blasts per bomb: Lv2+ bursts twice (5 dmg, then 3 dmg 0.4s later
+ *  from the same spot); Lv3's two bombs each keep the double blast. */
+export function bombBurstsFor(level: number): number {
+  return level >= 2 ? 2 : 1;
+}
+export const BOMB_SECOND_BLAST_DMG = 3;
+export const BOMB_SECOND_BLAST_DELAY = 0.4;
+/**
+ * 切りおろし sword wave: runs along the floor ahead of the player,
+ * piercing each enemy / the boss once. It does NOT pass through
+ * walls (2026-12-30): a terrain face, crate, trap crate, barrel or
+ * gate taller than a small step extinguishes it on contact — a crate
+ * is smashed (a trap crate lit) as the wave dies there. Slopes are
+ * floor: it climbs and descends them, but the vertical face at a
+ * slope's high end is a wall. Roofs and one-way platforms never
+ * block it horizontally: it rides along their top when running on
+ * them and passes underneath otherwise (the plaster wall under a
+ * roof is background, so it passes in front of buildings). Water
+ * extinguishes it. See updateSwordWave.
+ */
+export const SWORD_WAVE = { speed: 620, range: 360, dmg: 2 } as const;
+
+/**
+ * Projectile sizes (enlarged 2026-12-30, visual and hit radius
+ * together, hit radius kept a little forgiving vs the drawing):
+ * - bullet （銃弾, both sides): drawn radius 3.6/3.8 -> 5.2px
+ *   (diameter 10.4), trail 3.4/3.6 -> 5px thick, 34/40 -> 44/48px
+ *   long; hit radius 5px.
+ * - arrow （矢, incl. batted back): drawn length ~47 -> ~62px
+ *   (tip +26, fletching -35), shaft 3 -> 4px, head half-width
+ *   3.6 -> 5px; hit radius 6px plus a tip probe against terrain.
+ * - shuriken （手裏剣, incl. batted back): drawn radius 13 -> 17.5px;
+ *   hit radius 10px.
+ * Kunai and fire are unchanged (not part of the request).
+ */
+export const PROJECTILE_SIZE = {
+  bulletRadius: 5.2, bulletHitRadius: 5,
+  arrowTip: 26, arrowTail: 35, arrowHitRadius: 6,
+  shurikenRadius: 17.5, shurikenHitRadius: 10,
+} as const;
+/**
+ * Stuck arrows: an arrow that hits terrain / a crate / a roof sticks
+ * where it landed — flight angle kept, head buried, shaft + fletching
+ * showing, a short quiver wobble and an entry crack — for
+ * STUCK_ARROW_SEC, fading out over the last STUCK_ARROW_FADE_SEC.
+ * No hitbox while stuck. At most MAX_STUCK_ARROWS stay in the world;
+ * sticking one more removes the oldest.
+ */
+export const STUCK_ARROW_SEC = 3.0;
+export const STUCK_ARROW_FADE_SEC = 0.7;
+export const MAX_STUCK_ARROWS = 16;
+/** Hit radius per enemy projectile kind (0 = point, kunai / fire). */
+function projectileHitRadius(kind: Projectile["kind"]): number {
+  if (kind === "bullet") return PROJECTILE_SIZE.bulletHitRadius;
+  if (kind === "arrow") return PROJECTILE_SIZE.arrowHitRadius;
+  if (kind === "shuriken") return PROJECTILE_SIZE.shurikenHitRadius;
+  return 0;
+}
+/** Drawn bomb size multiplier per power level (held / thrown / icon),
+ *  so the level-up reads at a glance: x1.00 / x1.14 / x1.28 / x1.42. */
+export function bombVisualScaleFor(level: number): number {
+  return 1 + 0.14 * Math.min(Math.max(level, 0), 3);
 }
 
 /** Healing items: だんご restores 1 HP, おにぎり restores 2 HP. */
@@ -188,9 +423,11 @@ export const DROP_SPIKE_RAISE_SPEED = 165;
 /** Chain length limit: over a pit the spike stops this far below its
  *  hanging spot and winches back instead of falling forever. */
 export const DROP_SPIKE_MAX_DROP = 470;
-/** Pop-up stakes cycle: hidden 0.9s, warning peek 0.3s, thrust+hold
- *  0.85s, retract 0.35s (2.4s total); 1 HP while extended. */
-export const POP_SPIKE_PERIOD = 2.4;
+/** Pop-up stakes default cycle: hidden 0.9s, warning peek 0.3s,
+ *  thrust+hold 0.85s, retract 0.35s (2.4s total); 1 HP while
+ *  extended. Per-spike length / period come from the stage def
+ *  (editor settings); the phase fractions scale with the period. */
+export const POP_SPIKE_PERIOD = POP_SPIKE_DEFAULT_PERIOD_SEC;
 /** Smashed crates (and detonated trap crates) never respawn during a
  *  run — they only come back when the stage restarts (reset()). The
  *  preset layouts keep every crate on an optional high road: the ground
@@ -202,7 +439,6 @@ export const ITEM_DESPAWN_SEC = 14;
 
 export const GUN_RELOAD = 1.6;
 export const BOMB_COOLDOWN = 2.2;
-export const BOMB_RADIUS = 118;
 
 interface EnemySpec {
   name: string; hp: number; speed: number; chaseSpeed: number; sight: number;
@@ -212,6 +448,12 @@ interface EnemySpec {
   minRange: number;
   windup: number; recover: number; dmg: number; h: number;
   behavior: "melee" | "spear" | "bow" | "gun" | "ninja" | "kite";
+  /** Elite （上位兵）: plain iron helmet + fuller armour in the art, a
+   *  two-part attack (comboWindup = the short second windup), and a
+   *  guaranteed koban on defeat. Damage stays 1 like the base kind;
+   *  the threat is HP, speed, shorter telegraphs and the combo. */
+  elite?: boolean;
+  comboWindup?: number;
 }
 
 export const ENEMY_TYPES: Record<EnemyKind, EnemySpec> = {
@@ -243,6 +485,32 @@ export const ENEMY_TYPES: Record<EnemyKind, EnemySpec> = {
     name: "忍者", hp: 2, speed: 92, chaseSpeed: 172, sight: 420,
     attackRange: 390, minRange: 235, windup: 0.38, recover: 0.95, dmg: 1, h: 74,
     behavior: "ninja",
+  },
+  // --- Elites （上位兵, 2026-12-30): HP +2 over the base kind,
+  // faster feet, shorter telegraphs, and a second attack chained
+  // straight after the first. Placed only in the later half of each
+  // stage (stage 5's corridor guards), replacing base spawns so the
+  // enemy count barely moves.
+  katanaElite: {
+    // 上位刀足軽: 2連斬り — a second slash after a 0.22s windup if
+    // the player is still in reach. Lunge 175 (base 150), reach 100.
+    name: "上位刀足軽", hp: 5, speed: 74, chaseSpeed: 132, sight: 340,
+    attackRange: 70, minRange: 0, windup: 0.34, recover: 0.55, dmg: 1, h: 80,
+    behavior: "melee", elite: true, comboWindup: 0.22,
+  },
+  spearElite: {
+    // 上位槍足軽: thrust, then a sweeping 薙ぎ (reach 150, hits in
+    // front and behind, taller band) after a 0.3s windup.
+    name: "上位槍足軽", hp: 6, speed: 66, chaseSpeed: 116, sight: 390,
+    attackRange: 168, minRange: 0, windup: 0.44, recover: 0.8, dmg: 1, h: 80,
+    behavior: "spear", elite: true, comboWindup: 0.3,
+  },
+  bowElite: {
+    // 上位弓足軽: 2連射 — a second arrow 0.32s of windup after the
+    // first, re-aimed at the player's then-current position.
+    name: "上位弓足軽", hp: 5, speed: 68, chaseSpeed: 110, sight: 500,
+    attackRange: 470, minRange: 190, windup: 0.5, recover: 1.0, dmg: 1, h: 80,
+    behavior: "bow", elite: true, comboWindup: 0.32,
   },
   kite: {
     // Kite-riding ninja: flies overhead tracking the player and drops
@@ -297,6 +565,11 @@ interface Enemy {
   /** Kite ninja: hover height (body top) and fire-drop charge timer. */
   homeY: number;
   chargeT: number;
+  /** Elite combo: chained second attacks still to come (0 or 1), and
+   *  whether the current windup / strike is that second attack
+   *  (spear elite's sweep, drawn and judged differently). */
+  comboLeft: number;
+  comboSecond: boolean;
 }
 
 interface Projectile {
@@ -306,14 +579,54 @@ interface Projectile {
   rot: number;
   /** >0 once stuck in terrain; counts down to despawn. */
   stuckT: number;
+  /** Stuck arrow only: seconds since it stuck (quiver wobble), the
+   *  flight angle it froze at, and the surface entry point + tangent
+   *  the crack is drawn along. The arrow is anchored to the solid it
+   *  stuck into (offset from its top-left), so one stuck in a moving
+   *  platform or a falling crate rides along; if that crate breaks or
+   *  the platform vanishes, the arrow goes with it. */
+  stuckAge?: number;
+  stuckAngle?: number;
+  entryX?: number;
+  entryY?: number;
+  entryTangent?: number;
+  entryColor?: string;
+  stuckSolid?: Solid;
+  stuckDx?: number;
+  stuckDy?: number;
+  entryDx?: number;
+  entryDy?: number;
+  /** Stuck in a gate that later opens: the arrow goes with the gate. */
+  stuckGate?: boolean;
+  /** Arrow / shuriken batted back by a katana swing (Lv2+): now
+   *  player-owned, flies in the player's facing direction and deals
+   *  `dmg` to the first enemy (or boss) it hits. Never hurts the
+   *  player and cannot be reflected twice. */
+  reflected?: boolean;
+  dmg?: number;
 }
 
 interface PProjectile {
-  kind: "bullet" | "bomb";
+  kind: "bullet" | "bomb" | "wave";
   x: number; y: number; vx: number; vy: number;
   life: number; fuse: number; dir: 1 | -1;
   /** Damage on hit (scatter pellets deal less than the centre ball). */
   dmg: number;
+  /** Bomb only: blast radius + drawn-size multiplier, fixed at throw
+   *  time from the power level so a mid-flight level change (koban
+   *  pickup / game-over halving) never resizes a bomb already thrown. */
+  blastRadius?: number;
+  visualScale?: number;
+  /** Bomb only: blasts still to come (Lv2+ double blast). After the
+   *  first blast the cracked core drops / rests where it burst and
+   *  `fuse` counts down to the second blast (`lingering`). */
+  burstsLeft?: number;
+  lingering?: boolean;
+  /** Sword wave only: distance travelled so far (range cap), and who
+   *  it has already cut (it pierces, once per target). */
+  travelled?: number;
+  hitEnemies?: Set<Enemy>;
+  hitBoss?: boolean;
 }
 
 type BossState =
@@ -354,8 +667,10 @@ interface DynPlatform {
   def: DynPlatformDef;
   x: number; y: number; // current top-left
   dx: number; dy: number; // movement applied this step (for carrying)
-  t: number; // moving: phase time; falling: state timer
-  state: "idle" | "shaking" | "falling" | "gone" | "ghost";
+  t: number; // moving: phase time; falling: shake timer
+  // A fallen floor stays "gone" for the rest of the run (no respawn);
+  // reset() rebuilds every platform idle on stage restart / retry.
+  state: "idle" | "shaking" | "falling" | "gone";
   vy: number;
   solid: Solid;
 }
@@ -456,6 +771,9 @@ interface PopSpike {
 const PIXEL_SCALE = {
   hero: 0.517, ashigaru: 0.535, spear: 0.535, bow: 0.52, gun: 0.525,
   ninja: 0.533, kite: 0.48, hanzo: 0.575, daimyo: 0.506,
+  // Elites reuse their base kind's frames in sprite mode (shelved);
+  // the helmet / armour distinction is Canvas版 art.
+  katanaElite: 0.535, spearElite: 0.535, bowElite: 0.52,
 } as const;
 
 // Decor names with a pixel-art frame; everything else (yagura, interior
@@ -505,6 +823,16 @@ export class Game {
   private jumpHeld = false;
   private jumpBuffer = 0;
   private attackBuffer = 0;
+  /** Attack button currently held (touch or key): the equipped
+   *  weapon's form repeats for as long as it stays down. */
+  private attackHeld = false;
+  /** Down (D-pad ▼ / ↓ / S) currently held: fast-fall while airborne.
+   *  Pressing it while standing on a one-way platform / roof /
+   *  falling or moving floor drops through instead (pressDown). */
+  private downHeld = false;
+  /** Seconds left of drop-through: one-way solids don't catch the
+   *  player while this runs, so ▼ on a platform falls through it. */
+  private dropThroughT = 0;
 
   // player
   private p = {
@@ -514,6 +842,17 @@ export class Game {
     // Walk/run cycle phase in frames; speed-linked, kept across walk<->run.
     stride: 0,
     attackStage: -1, attackT: 0, attackHitDone: false,
+    attackKind: null as KatanaMoveKind | SpearMoveKind | null,
+    // 切りおろし dive has started (windup over, plunging to the floor);
+    // scriptedAir exempts the 切り上げ leap / dive / 居合 dash from the
+    // variable jump-height clamp while the move owns the velocity.
+    attackDive: false, scriptedAir: false,
+    // 居合 / 突進 dash: invincible while this runs (dash only, not
+    // recovery); the hit sets keep the continuous dash hit to once
+    // per target.
+    attackInvincibleT: 0,
+    attackHitEnemies: new Set<Enemy>(), attackHitBoss: false,
+    attackDashEnded: false,
     weapon: "katana" as WeaponKind, gunCd: 0, bombCd: 0,
     invincible: 0, hurtT: 0, skidT: 0, turnT: 0, landT: 0,
     dead: false, deadT: 0, lastGroundX: 120, lastGroundY: GROUND_Y - 76,
@@ -621,6 +960,16 @@ export class Game {
 
   get stage(): StageDef { return this.level; }
 
+  /**
+   * Boss numeric parameter: a saved admin-editor boss draft sets
+   * level.bossParams and overrides the fallback (the current tuned
+   * value) at each call site; with no draft the fallback is used.
+   */
+  private bp(key: string, fallback: number): number {
+    const v = this.level.bossParams?.[key];
+    return typeof v === "number" && Number.isFinite(v) ? v : fallback;
+  }
+
   reset() {
     this.camX = Math.max(0, Math.min(
       Math.max(0, this.level.worldW - VIEW_W), this.level.startX - VIEW_W / 2 + 70,
@@ -690,14 +1039,21 @@ export class Game {
     this.p.gunCd = 0;
     this.p.bombCd = 0;
     this.p.attackStage = -1;
+    // A held attack button never carries into a fresh stage / retry.
+    this.attackHeld = false;
+    this.attackBuffer = 0;
     Object.assign(this.p, {
       x: this.level.startX, y: this.level.startBottom - 76, vx: 0, vy: 0,
       dir: 1, hp: this.p.maxHp,
       grounded: false, coyote: 0, anim: "idle", animT: 0, stride: 0,
-      attackStage: -1, attackT: 0, invincible: 0, hurtT: 0, skidT: 0,
+      attackStage: -1, attackT: 0, attackKind: null,
+      attackDive: false, scriptedAir: false, attackInvincibleT: 0,
+      attackHitBoss: false, attackDashEnded: false,
+      invincible: 0, hurtT: 0, skidT: 0,
       turnT: 0, landT: 0, dead: false, deadT: 0, slopeGrad: 0,
       lastGroundX: this.level.startX, lastGroundY: this.level.startBottom - 76,
     });
+    this.p.attackHitEnemies.clear();
     this.enemies = this.level.spawns.map((s) => {
       const spec = ENEMY_TYPES[s.kind];
       const kite = s.kind === "kite";
@@ -711,7 +1067,7 @@ export class Game {
         animT: Math.random() * 2, struck: false, grounded: false,
         cooldown: 1.1 + Math.random() * 0.9, leapCd: 0, aimAngle: Math.PI,
         retreating: false, turnCd: 0,
-        homeY: s.top, chargeT: 0,
+        homeY: s.top, chargeT: 0, comboLeft: 0, comboSecond: false,
       };
     });
     const bs = this.level.boss;
@@ -721,7 +1077,7 @@ export class Game {
       name: bs.name,
       x: bs.x, y: bs.top - (hanzo ? 92 : 116), vx: 0, vy: 0,
       w: hanzo ? 40 : 46, h: hanzo ? 92 : 116,
-      hp: hanzo ? 52 : 64, maxHp: hanzo ? 52 : 64, dir: -1, slopeGrad: 0,
+      hp: this.bp("hp", hanzo ? 52 : 64), maxHp: this.bp("hp", hanzo ? 52 : 64), dir: -1, slopeGrad: 0,
       state: "idle", t: 0, flash: 0, animT: 0, grounded: false,
       attackStep: 0, comboLeft: 0, struck: false, poise: 0,
       phase2: false, summonsDone: 0, pattern: 0, dashFromX: bs.x, introT: 0,
@@ -752,10 +1108,37 @@ export class Game {
     this.jumpBuffer = 0;
     this.attackBuffer = 0;
     this.jumpHeld = false;
+    this.attackHeld = false;
+    this.downHeld = false;
+    this.dropThroughT = 0;
   }
   pressJump() { this.jumpBuffer = 0.12; this.jumpHeld = true; }
   releaseJump() { this.jumpHeld = false; }
-  pressAttack() { this.attackBuffer = 0.18; }
+  /** Attack button down: buffer one swing and mark held, so the form
+   *  keeps repeating until releaseAttack (touch / keyboard alike). */
+  pressAttack() { this.attackBuffer = 0.18; this.attackHeld = true; }
+  releaseAttack() { this.attackHeld = false; }
+  /** Down held / released (fast-fall while airborne). */
+  setDown(held: boolean) { this.downHeld = held; }
+  /** Down pressed: standing on a one-way platform / roof / falling
+   *  or moving floor, drop through it. On solid ground (or airborne)
+   *  this does nothing by itself; the held state still fast-falls.
+   *  Only the press drops — holding ▼ through a landing stays on
+   *  the platform, so a fast-fall onto one never falls through. */
+  pressDown() {
+    const p = this.p;
+    if (p.dead || !p.grounded || this.phase !== "playing") return;
+    const feet = p.y + p.h;
+    const onOneWay = this.solids().some((s) =>
+      s.oneWay && p.x + p.w > s.x + 2 && p.x < s.x + s.w - 2 &&
+      Math.abs(feet - s.y) <= 6);
+    if (!onOneWay) return;
+    this.dropThroughT = 0.28;
+    p.grounded = false;
+    p.coyote = 0;
+    p.vy = Math.max(p.vy, 80);
+    p.y += 2;
+  }
 
   /** Instant weapon switch (ground or air); cancels any swing in progress. */
   setWeapon(weapon: WeaponKind) {
@@ -763,6 +1146,13 @@ export class Game {
     this.p.weapon = weapon;
     this.p.attackStage = -1;
     this.p.attackT = 0;
+    this.p.attackKind = null;
+    this.p.attackDive = false;
+    this.p.scriptedAir = false;
+    this.p.attackInvincibleT = 0;
+    this.p.attackDashEnded = false;
+    // A still-held attack button carries over: the new weapon starts
+    // its form on the next update (subject to its cooldown).
     this.sfx.unlock();
     this.sfx.weaponSwitch();
     this.burst(this.p.x + this.p.w / 2, this.p.y + 24, "#ffe9a8", 7, 130);
@@ -1019,6 +1409,9 @@ export class Game {
       }
       if (!(e.x < s.x + s.w && e.x + e.w > s.x && e.y < s.y + s.h && e.y + e.h > s.y)) continue;
       if (s.oneWay) {
+        // ▼ drop-through: one-way solids don't catch the player
+        // while the timer runs (enemies are unaffected).
+        if (e === this.p && this.dropThroughT > 0) continue;
         if (e.vy >= 0 && prevBottom <= s.y + 8 && s.y < landY) {
           landY = s.y; landGrad = 0;
         }
@@ -1096,10 +1489,12 @@ export class Game {
     this.timeMs += dt * 1000;
     this.jumpBuffer = Math.max(0, this.jumpBuffer - dt);
     this.attackBuffer = Math.max(0, this.attackBuffer - dt);
+    this.dropThroughT = Math.max(0, this.dropThroughT - dt);
     p.gunCd = Math.max(0, p.gunCd - dt);
     p.bombCd = Math.max(0, p.bombCd - dt);
     this.noticeT = Math.max(0, this.noticeT - dt);
     p.invincible = Math.max(0, p.invincible - dt);
+    p.attackInvincibleT = Math.max(0, p.attackInvincibleT - dt);
     this.gateNoticeT = Math.max(0, this.gateNoticeT - dt);
     p.hurtT = Math.max(0, p.hurtT - dt);
     p.landT = Math.max(0, p.landT - dt);
@@ -1157,8 +1552,16 @@ export class Game {
     p.skidT = Math.max(0, p.skidT - dt);
     p.turnT = Math.max(0, p.turnT - dt);
 
-    // Horizontal movement
-    if (attacking && p.grounded) {
+    // Horizontal movement. While slashing on the ground the feet plant
+    // (only each move's lunge carries the body); the 居合 / 突進 dash
+    // owns vx outright until its recovery, so neither the plant-feet
+    // decay nor the direction input can slow or steer it mid-dash.
+    const dashing = attacking && !p.attackDashEnded &&
+      (p.attackKind === "iai" || p.attackKind === "spearRush");
+    if (dashing) {
+      p.vx = p.dir * (p.attackKind === "iai"
+        ? KATANA_IAI.dashSpeed : SPEAR_RUSH.dashSpeed);
+    } else if (attacking && p.grounded) {
       p.vx *= Math.pow(0.0015, dt); // plant feet while slashing
     } else if (this.moveDir !== 0) {
       p.vx += this.moveDir * accel * dt;
@@ -1178,7 +1581,7 @@ export class Game {
 
     // Jump (coyote + buffer + variable height)
     p.coyote = p.grounded ? 0.09 : Math.max(0, p.coyote - dt);
-    if (this.jumpBuffer > 0 && (p.grounded || p.coyote > 0) && p.hurtT <= 0) {
+    if (this.jumpBuffer > 0 && (p.grounded || p.coyote > 0) && p.hurtT <= 0 && !p.scriptedAir) {
       p.vy = -800;
       p.grounded = false;
       p.coyote = 0;
@@ -1186,8 +1589,17 @@ export class Game {
       this.sfx.jump();
       this.burst(p.x + p.w / 2, p.y + p.h, "#e8e0c8", 5, 90);
     }
-    if (!this.jumpHeld && p.vy < -300) p.vy = -300; // variable jump height
-    p.vy = Math.min(980, p.vy + GRAVITY * dt * (p.vy > 0 ? 1.18 : 1));
+    // Variable jump height — but never clamp the katana's scripted
+    // 切り上げ leap / 切りおろし windup rise / 居合 dash.
+    if (!this.jumpHeld && !p.scriptedAir && p.vy < -300) p.vy = -300;
+    // ▼ held in the air: fast-fall (heavier gravity, higher terminal
+    // speed; while rising it also cuts the jump short). Scripted
+    // moves （切り上げ / 切りおろし / 居合） keep their own velocity.
+    const fastFall = this.downHeld && !p.grounded && !p.scriptedAir;
+    p.vy = Math.min(
+      fastFall ? 1320 : 980,
+      p.vy + GRAVITY * dt * (p.vy > 0 ? 1.18 : 1) * (fastFall ? 1.9 : 1),
+    );
 
     const wasGrounded = p.grounded;
     const fallSpeed = p.vy;
@@ -1224,9 +1636,9 @@ export class Game {
     this.camX += (target - this.camX) * Math.min(1, dt * 7);
     this.camX = Math.max(0, Math.min(Math.max(0, this.level.worldW - VIEW_W), this.camX));
 
-    // Goal: every stage ends at the same glowing gate doorway. The
-    // karakuri gate stays barred until all enemies fall; everywhere else
-    // the doorway glows from the start and stepping into it clears.
+    // Goal: the karakuri gate stays barred until all enemies fall;
+    // everywhere else (gate doorway or glowing ground) stepping into
+    // the goal zone clears. The zone is the same for both appearances.
     if (this.level.goalKind === "gate") {
       this.updateGateGoal(dt);
     } else if (!p.dead && this.phase === "playing" &&
@@ -1295,7 +1707,8 @@ export class Game {
         else d.x = d.def.x + off;
       } else {
         // Falling floor state machine: idle -> shaking (stood on) ->
-        // falling -> gone -> ghost (about to return) -> idle.
+        // falling -> gone. Once it has fallen it never respawns during
+        // the run; only a stage restart / retry (reset()) restores it.
         switch (d.state) {
           case "idle":
             if (pPlat === d && !p.dead) {
@@ -1316,24 +1729,11 @@ export class Game {
           case "falling":
             d.vy = Math.min(900, d.vy + GRAVITY * 0.85 * dt);
             d.y += d.vy * dt;
-            if (d.y > VIEW_H + 70) { d.state = "gone"; d.t = 2.4; }
+            if (d.y > VIEW_H + 70) d.state = "gone";
             break;
           case "gone":
-            d.t -= dt;
-            if (d.t <= 0) { d.state = "ghost"; d.t = 0.55; d.x = d.def.x; d.y = d.def.y; }
+            // Terminal for this run: no respawn (see above).
             break;
-          case "ghost": {
-            d.t -= dt;
-            // Don't materialise inside the player; wait until clear.
-            const blocked = p.x + p.w > d.x && p.x < d.x + d.def.w &&
-              p.y + p.h > d.y - 4 && p.y < d.y + 20;
-            if (d.t <= 0 && !blocked) {
-              d.state = "idle";
-              d.vy = 0;
-              this.burst(d.x + d.def.w / 2, d.y + 6, "#ffe9a8", 8, 110);
-            }
-            break;
-          }
         }
       }
       d.dx = d.x - prevX;
@@ -1703,7 +2103,7 @@ export class Game {
   // --- spike traps （落下とげ / 出現棘） ------------------------------------
   /**
    * Falling spikes hang until the player passes underneath, shake as a
-   * telegraph (shadow on the floor below), then drop: 1 HP on contact
+   * telegraph (no floor shadow), then drop: 1 HP on contact
    * while falling. The spike embeds in the floor, then its chain
    * winches it slowly back up to the hanging spot (no contact damage
    * while rising, so the player can pass under it) and the cycle
@@ -1797,21 +2197,28 @@ export class Game {
       }
     }
     for (const s of this.popSpikes) {
-      const prev = s.t % POP_SPIKE_PERIOD;
+      // Per-spike period (editor setting, default 2.4s); the phase
+      // fractions are the old fixed timings scaled to the period:
+      // hidden 0-37.5% / warning peek 37.5-50% / thrust 50-56.25% /
+      // hold 56.25-85.4% / retract 85.4-100%.
+      const period = s.def.periodSec ?? POP_SPIKE_PERIOD;
+      const prev = s.t % period;
       s.t += dt;
-      const cycle = s.t % POP_SPIKE_PERIOD;
-      // hidden 0-0.9 / warning peek 0.9-1.2 / thrust 1.2-1.35 /
-      // hold 1.35-2.05 / retract 2.05-2.4
-      if (cycle < 0.9) s.ext01 = 0;
-      else if (cycle < 1.2) s.ext01 = ((cycle - 0.9) / 0.3) * 0.18;
-      else if (cycle < 1.35) s.ext01 = 0.18 + ((cycle - 1.2) / 0.15) * 0.82;
-      else if (cycle < 2.05) s.ext01 = 1;
-      else s.ext01 = Math.max(0, 1 - (cycle - 2.05) / 0.35);
-      s.warning = cycle >= 0.9 && cycle < 1.35;
-      if (prev < 1.2 && cycle >= 1.2 &&
+      const cycle = s.t % period;
+      const f = cycle / period;
+      if (f < 0.375) s.ext01 = 0;
+      else if (f < 0.5) s.ext01 = ((f - 0.375) / 0.125) * 0.18;
+      else if (f < 0.5625) s.ext01 = 0.18 + ((f - 0.5) / 0.0625) * 0.82;
+      else if (f < 0.854) s.ext01 = 1;
+      else s.ext01 = Math.max(0, 1 - (f - 0.854) / 0.146);
+      s.warning = f >= 0.375 && f < 0.5625;
+      if (prev < period * 0.5 && cycle >= period * 0.5 &&
           Math.abs(pcx - (s.def.x + 24)) < 540) this.sfx.spikePop();
       if (s.ext01 <= 0.55 || p.dead || this.phase !== "playing") continue;
-      const ext = s.ext01 * 40;
+      // Reach: lengthTiles blocks minus the plate inset (3 tiles
+      // default = 136px of stake; 1 tile = the old 40px).
+      const lengthTiles = s.def.lengthTiles ?? POP_SPIKE_DEFAULT_LENGTH_TILES;
+      const ext = s.ext01 * (lengthTiles * TILE - 8);
       const { x, y, dir } = s.def;
       let x0 = 0, x1 = 0, y0 = 0, y1 = 0;
       if (dir === "up") { x0 = x + 7; x1 = x + 41; y0 = y + 42 - ext; y1 = y + 44; }
@@ -1907,7 +2314,7 @@ export class Game {
       // Fire on a dynamic platform rides it; if the platform drops or
       // vanishes, the patch goes with it rather than floating in air.
       if (f.plat) {
-        if (f.plat.state === "falling" || f.plat.state === "gone" || f.plat.state === "ghost") {
+        if (f.plat.state === "falling" || f.plat.state === "gone") {
           f.t = f.life;
           continue;
         }
@@ -1978,7 +2385,7 @@ export class Game {
         this.chain = null;
         if (b.state === "chain") {
           b.state = "recover";
-          b.t = b.phase2 ? 0.5 : 0.68;
+          b.t = b.phase2 ? this.bp("chainReturnRecoverPhase2", 0.5) : this.bp("chainReturnRecover", 0.68);
         }
         return;
       }
@@ -1991,16 +2398,24 @@ export class Game {
     const p = this.p;
     const combo = this.combo();
     if (p.attackStage < 0) {
-      if (this.attackBuffer > 0 && p.hurtT <= 0) {
+      // A buffered tap or a held button both start the form. Holding
+      // through hurt / reload / cooldown simply waits (the form
+      // resumes when the gate opens); a tap during reload only gets
+      // the notice, because its buffer is spent here.
+      if ((this.attackBuffer > 0 || this.attackHeld) && p.hurtT <= 0) {
         // Gun reload / bomb cooldown gate (movement & switching stay free).
         if (p.weapon === "gun" && p.gunCd > 0) {
-          this.attackBuffer = 0;
-          this.notice("装填中…");
+          if (this.attackBuffer > 0) {
+            this.attackBuffer = 0;
+            this.notice("装填中…");
+          }
           return;
         }
         if (p.weapon === "bomb" && p.bombCd > 0) {
-          this.attackBuffer = 0;
-          this.notice("爆弾クールダウン中…");
+          if (this.attackBuffer > 0) {
+            this.attackBuffer = 0;
+            this.notice("爆弾クールダウン中…");
+          }
           return;
         }
         this.attackBuffer = 0;
@@ -2009,26 +2424,135 @@ export class Game {
       return;
     }
     const stage = combo[p.attackStage];
-    if (!stage) { p.attackStage = -1; return; }
+    if (!stage) {
+      p.attackStage = -1; p.attackKind = null; p.scriptedAir = false;
+      p.attackInvincibleT = 0; p.attackDashEnded = false;
+      return;
+    }
     p.attackT += dt;
-    // Blade weapons can cut arrows / shuriken out of the air through the
-    // whole active part of the swing; gun and bomb cannot.
+    const slam = p.weapon === "katana" && stage.kind === "slam";
+    const iai = p.weapon === "katana" && stage.kind === "iai";
+    const rush = p.weapon === "spear" && stage.spearKind === "spearRush";
+    if (slam && !p.attackHitDone) {
+      // 切りおろし: wind up overhead (still rising / hovering), then
+      // plunge. The blow lands on touchdown, not on a fixed timer;
+      // over a pit it times out in mid-air so the combo never hangs.
+      if (!p.attackDive && p.attackT >= stage.hitAt * 0.55) {
+        p.attackDive = true;
+        p.vy = 920;
+        p.vx = p.dir * 270;
+        this.sfx.katanaThrust();
+      } else if (!p.attackDive) {
+        p.vy = Math.min(p.vy, -140);
+      }
+      if (p.attackDive && (p.grounded || p.attackT >= stage.dur + 0.38)) {
+        p.attackHitDone = true;
+        this.applySlashHit(p.attackStage);
+        this.spawnSwordWave();
+        this.sfx.swordWave();
+        this.shake = Math.max(this.shake, 6);
+        this.burst(p.x + p.w / 2 + p.dir * 30, p.y + p.h - 4, "#bfe3ff", 14, 240);
+        this.burst(p.x + p.w / 2, p.y + p.h - 2, "#d8c9a3", 9, 150);
+      }
+    }
+    if (iai) {
+      // 居合: dash forward at fixed speed with the blade out — the
+      // hit is continuous (once per target, see applySlashHit) and
+      // the dash itself is invincible. Recovery drops to a short
+      // slide with no invincibility. vy is capped so the dash stays
+      // level off a ledge / in the air instead of arcing down.
+      const dashDur = stage.dur * KATANA_IAI.dashFraction;
+      if (p.attackT <= dashDur) {
+        p.vx = p.dir * KATANA_IAI.dashSpeed;
+        p.vy = Math.min(p.vy, 60);
+        this.particles.push({
+          x: p.x + p.w / 2 - p.dir * 16, y: p.y + 18 + Math.random() * 44,
+          vx: -p.dir * 160, vy: 0,
+          life: 0, maxLife: 0.22, color: "rgba(160,220,255,0.75)",
+          size: 3.5, grav: 0,
+        });
+      } else if (!p.attackDashEnded) {
+        p.attackDashEnded = true;
+        p.attackInvincibleT = 0;
+        p.vx = p.dir * 80;
+      }
+      if (p.attackT >= stage.hitAt) this.applySlashHit(p.attackStage);
+    }
+    if (rush) {
+      // 突進: rush forward at fixed speed while spinning the spear
+      // three turns — the hit is continuous through the dash and
+      // covers both sides (once per target, see applySlashHit), and
+      // the dash itself is invincible. Recovery drops to a short
+      // slide with no invincibility and no hit. vy is capped so the
+      // rush stays level off a ledge / in the air.
+      if (p.attackT <= SPEAR_RUSH.dashDur) {
+        p.vx = p.dir * SPEAR_RUSH.dashSpeed;
+        p.vy = Math.min(p.vy, 60);
+        // Dust kicked up at the feet + a green-white spin streak.
+        this.particles.push({
+          x: p.x + p.w / 2 - p.dir * 14, y: p.y + p.h - 4,
+          vx: -p.dir * 190, vy: -30,
+          life: 0, maxLife: 0.26, color: "rgba(216,201,163,0.8)",
+          size: 3.5, grav: 0,
+        });
+        const spinA = (p.attackT / SPEAR_RUSH.dashDur) *
+          SPEAR_RUSH.spins * Math.PI * 2 - 1.2;
+        this.particles.push({
+          x: p.x + p.w / 2 + Math.cos(spinA) * SPEAR_RUSH.range * p.dir,
+          y: p.y + 13 + Math.sin(spinA) * SPEAR_RUSH.range * 0.72,
+          vx: -p.dir * 120, vy: 0,
+          life: 0, maxLife: 0.16, color: "rgba(170,225,190,0.8)",
+          size: 3, grav: 0,
+        });
+      } else if (!p.attackDashEnded) {
+        p.attackDashEnded = true;
+        p.attackInvincibleT = 0;
+        p.vx = p.dir * 110;
+      }
+      if (p.attackT >= stage.hitAt && p.attackT <= SPEAR_RUSH.dashDur)
+        this.applySlashHit(p.attackStage);
+    }
+    // Blade weapons deal with arrows / shuriken through the whole
+    // active part of the swing (katana Lv2+ はじき返し, otherwise
+    // 斬り落とし; see reflectProjectiles); gun and bomb cannot. The
+    // rush spin only cuts them down while the dash is running.
     if ((p.weapon === "katana" || p.weapon === "spear") &&
-        p.attackT >= 0.03 && p.attackT <= stage.dur * 0.9) this.cutProjectiles();
-    if (!p.attackHitDone && p.attackT >= stage.hitAt) {
+        p.attackT >= 0.03 &&
+        (rush ? p.attackT <= SPEAR_RUSH.dashDur
+          : p.attackT <= stage.dur * 0.9 ||
+            (slam && p.attackDive && !p.attackHitDone)))
+      this.reflectProjectiles();
+    if (!slam && !iai && !rush && !p.attackHitDone && p.attackT >= stage.hitAt) {
       p.attackHitDone = true;
       if (p.weapon === "gun") this.firePlayerGun();
       else if (p.weapon === "bomb") this.throwPlayerBomb();
       else this.applySlashHit(p.attackStage);
     }
-    if (p.attackT >= stage.dur) {
+    // A slam still falling at its nominal end holds the stage until
+    // it lands (bounded by the mid-air timeout above).
+    const slamHolding = slam && !p.attackHitDone && p.attackT < stage.dur + 0.42;
+    if (p.attackT >= stage.dur && !slamHolding) {
       const next = p.attackStage + 1;
-      if (this.attackBuffer > 0 && next < combo.length) {
+      const wantsMore = this.attackBuffer > 0 || this.attackHeld;
+      if (wantsMore && next < combo.length) {
         this.attackBuffer = 0;
         this.startSwing(next);
+      } else if (this.attackHeld && next >= combo.length &&
+          !(p.weapon === "gun" && p.gunCd > 0) &&
+          !(p.weapon === "bomb" && p.bombCd > 0)) {
+        // Held button: the form loops straight back to its first
+        // move. Gun / bomb end the swing instead and let the idle
+        // gate above wait out the reload / cooldown silently.
+        this.attackBuffer = 0;
+        this.startSwing(0);
       } else {
         p.attackStage = -1;
         p.attackT = 0;
+        p.attackKind = null;
+        p.attackDive = false;
+        p.scriptedAir = false;
+        p.attackInvincibleT = 0;
+        p.attackDashEnded = false;
       }
       this.emitHud();
     }
@@ -2047,12 +2571,62 @@ export class Game {
     const p = this.p;
     const spec = this.combo()[stage];
     if (!spec) return;
+    // Facing is locked during a swing, but each new move (including
+    // the held-button loop back to move 1) turns toward the held
+    // direction first — so holding attack + ◀/▶ keeps attacking that
+    // way, and flipping direction mid-combo turns at the next move.
+    // With no direction held, the current facing is kept.
+    if (this.moveDir !== 0) p.dir = this.moveDir as 1 | -1;
     p.attackStage = stage;
     p.attackT = 0;
     p.attackHitDone = false;
+    p.attackKind = spec.kind ?? spec.spearKind ?? null;
+    p.attackDive = false;
+    p.attackDashEnded = false;
+    p.attackHitBoss = false;
+    p.attackHitEnemies.clear();
     if (p.grounded) p.vx = p.dir * spec.lunge;
     else p.vx += p.dir * spec.lunge * 0.35;
-    if (p.weapon === "katana") this.sfx.slash(stage);
+    if (p.weapon === "katana" && spec.kind === "rising") {
+      // 切り上げ: a small leap (~60px apex) carrying the slash up.
+      p.scriptedAir = true;
+      p.vy = Math.min(p.vy, -470);
+      p.grounded = false;
+      this.burst(p.x + p.w / 2, p.y + p.h, "#e8e0c8", 6, 100);
+    } else if (p.weapon === "katana" && spec.kind === "slam") {
+      // 切りおろし windup: rise a little more while raising the blade
+      // overhead; updateAttack plunges once the windup is done.
+      p.scriptedAir = true;
+      p.vy = Math.min(p.vy, -300);
+      p.vx = p.dir * 150;
+      p.grounded = false;
+    } else if (p.weapon === "katana" && spec.kind === "iai") {
+      // 居合: full dash speed from the first frame (ground or air),
+      // invincible for the dash portion only.
+      p.scriptedAir = true;
+      p.vx = p.dir * KATANA_IAI.dashSpeed;
+      p.vy = Math.min(p.vy, 60);
+      p.attackInvincibleT = spec.dur * KATANA_IAI.dashFraction;
+      this.burst(p.x + p.w / 2 - p.dir * 18, p.y + p.h - 6, "#d8c9a3", 8, 140);
+    } else if (p.weapon === "spear" && spec.spearKind === "spearRush") {
+      // 突進: full rush speed from the first frame (ground or air),
+      // spear already spinning; invincible for the dash portion only.
+      p.scriptedAir = true;
+      p.vx = p.dir * SPEAR_RUSH.dashSpeed;
+      p.vy = Math.min(p.vy, 60);
+      p.attackInvincibleT = SPEAR_RUSH.dashDur;
+      this.burst(p.x + p.w / 2 - p.dir * 18, p.y + p.h - 6, "#d8c9a3", 10, 160);
+      this.texts.push({
+        x: p.x + p.w / 2 + p.dir * 40, y: p.y - 20,
+        text: "突進!", color: "#aee2be", life: 0,
+      });
+    } else {
+      p.scriptedAir = false;
+    }
+    if (p.weapon === "katana" && spec.kind === "iai") this.sfx.iai();
+    else if (p.weapon === "katana" && spec.kind === "thrust") this.sfx.katanaThrust();
+    else if (p.weapon === "katana") this.sfx.slash(stage);
+    else if (p.weapon === "spear" && spec.spearKind === "spearRush") this.sfx.spearRush();
     else if (p.weapon === "spear") this.sfx.spearThrust();
     this.emitHud();
   }
@@ -2090,6 +2664,9 @@ export class Game {
       this.texts.push({ x: e.x + e.w / 2, y: e.y - 30, text: "撃破!", color: "#ffb3a0", life: 0 });
       const drop = this.rollDrop(ENEMY_DROP);
       if (drop) this.spawnItem(drop, e.x + e.w / 2, e.y + e.h * 0.4);
+      // Elites always drop a koban on top of the normal roll.
+      if (ENEMY_TYPES[e.kind].elite)
+        this.spawnItem("koban", e.x + e.w / 2, e.y + e.h * 0.32);
     } else if (e.kind === "kite") {
       // Kite ninja is knocked sideways but stays airborne (no stun fall).
       e.vx = dir * Math.min(knock, 200);
@@ -2099,6 +2676,8 @@ export class Game {
     } else {
       e.state = "stun";
       e.t = 0.28;
+      e.comboLeft = 0; // a hit interrupts the elite combo chain
+      e.comboSecond = false;
     }
     this.emitHud();
   }
@@ -2142,7 +2721,7 @@ export class Game {
       this.emitHud();
       return;
     }
-    if (!wasPhase2 && b.hp <= b.maxHp / 2) {
+    if (!wasPhase2 && b.hp <= b.maxHp * this.bp("phase2HpPercent", 50) / 100) {
       b.phase2 = true;
       this.sfx.roar();
       this.sfx.drum();
@@ -2156,12 +2735,12 @@ export class Game {
     }
     // Poise break: only heavy accumulated damage staggers a boss, and
     // never mid-dash / mid-leap. Hanzo is lighter: poise 12, stun 1.15s.
-    const poiseLimit = b.kind === "hanzo" ? 12 : 14;
+    const poiseLimit = this.bp("poiseLimit", b.kind === "hanzo" ? 12 : 14);
     if (b.poise >= poiseLimit && b.state !== "dash" && b.state !== "leap" &&
         b.state !== "intro") {
       b.poise = 0;
       b.state = "stun";
-      b.t = b.kind === "hanzo" ? 1.15 : 1.25;
+      b.t = this.bp("stunSeconds", b.kind === "hanzo" ? 1.15 : 1.25);
       this.chain = null;
       b.vx = dir * 120;
       this.texts.push({
@@ -2176,37 +2755,101 @@ export class Game {
     const p = this.p;
     const spec = this.combo()[stage];
     if (!spec) return;
-    const finisher = p.weapon === "katana" && stage >= 2;
-    const sweep = p.weapon === "spear" && stage === 1;
+    const kind = p.weapon === "katana" ? spec.kind : undefined;
+    const thrust = kind === "thrust";
+    const iai = kind === "iai";
+    const sweep = p.weapon === "spear" && spec.spearKind === "spearSweep";
+    const rush = p.weapon === "spear" && spec.spearKind === "spearRush";
+    // Heavy moves: the leap slash, the dive slam, the thrust, the
+    // 居合 dash and the 突進 rush get the launch / shake / label
+    // treatment; plain slashes don't.
+    const finisher = kind === "rising" || kind === "slam" || thrust || iai || rush;
     const cx = p.x + p.w / 2;
-    const hitX0 = p.dir > 0 ? cx - 6 : cx - spec.range;
-    const hitX1 = p.dir > 0 ? cx + spec.range : cx + 6;
-    const yPad = sweep ? 46 : 26;
+    // The rush spin covers both sides of the player; every other
+    // melee move only reaches in the facing direction.
+    const hitX0 = rush ? cx - spec.range
+      : p.dir > 0 ? cx - 6 : cx - spec.range;
+    const hitX1 = rush ? cx + spec.range
+      : p.dir > 0 ? cx + spec.range : cx + 6;
+    // Vertical band (px above the player's head / below the feet),
+    // matched to each drawn arc. The spear sweep used to reach only
+    // 46px above the head while its drawn arc tops out ~104px up, so
+    // enemies on a ledge / slope above (or a kite ninja) visually
+    // inside the sweep whiffed; it now covers the whole arc. The
+    // thrust stays a narrow straight stab.
+    const band: Record<KatanaMoveKind, [number, number]> = {
+      down: [58, 14], up: [64, 18], rising: [80, 10],
+      slam: [44, 22], thrust: [8, 10], iai: [54, 18],
+    };
+    // The rush spin orbits at range 124 around the shoulder, so its
+    // band reaches 88px above the head (the spear tip's drawn top).
+    const [yPad, yPadBottom] = sweep ? [104, 14]
+      : rush ? [88, 18]
+      : kind ? band[kind]
+      : [26, 10]; // spear thrust
+    const hitLabel = kind === "rising" ? "切り上げ!"
+      : kind === "slam" ? "切りおろし!"
+      : iai ? `居合 ${spec.dmg}`
+      : rush ? `突進 ${spec.dmg}`
+      : thrust ? "突き!"
+      : sweep ? "薙ぎ払い!" : p.weapon === "spear" ? "突き!" : undefined;
     let hitAny = false;
     for (const e of this.enemies) {
       if (e.state === "dead") continue;
+      // 居合 / 突進 hit continuously while dashing, once per enemy.
+      if ((iai || rush) && p.attackHitEnemies.has(e)) continue;
       if (e.x + e.w < hitX0 || e.x > hitX1) continue;
-      if (e.y + e.h < p.y - yPad || e.y > p.y + p.h + 10) continue;
+      if (e.y + e.h < p.y - yPad || e.y > p.y + p.h + yPadBottom) continue;
       hitAny = true;
+      if (iai || rush) p.attackHitEnemies.add(e);
+      // The rush knocks targets away from the player, so an enemy
+      // caught behind is thrown backward, not through the player.
+      const knockDir = rush
+        ? ((e.x + e.w / 2 >= cx ? 1 : -1) as 1 | -1) : p.dir;
       this.damageEnemy(
-        e, spec.dmg, p.dir, spec.knock, finisher || sweep ? -260 : -120,
-        finisher ? (stage >= 3 ? `${stage + 1}段目!` : "大斬り!") : sweep ? "薙ぎ払い!" : p.weapon === "spear" ? "突き!" : undefined,
+        e, spec.dmg, knockDir, spec.knock,
+        kind === "rising" ? -360
+          : thrust ? -90
+          : iai ? -180
+          : rush ? -220
+          : finisher || sweep ? -260 : -120,
+        hitLabel,
       );
     }
     const b = this.boss;
     if (b && b.state !== "dead" && b.state !== "idle" &&
+        !((iai || rush) && p.attackHitBoss) &&
         b.x + b.w >= hitX0 && b.x <= hitX1 &&
-        b.y + b.h >= p.y - yPad && b.y <= p.y + p.h + 16) {
+        b.y + b.h >= p.y - yPad && b.y <= p.y + p.h + yPadBottom + 6) {
       hitAny = true;
-      this.damageBoss(spec.dmg, p.dir,
-        finisher ? (stage >= 3 ? `${stage + 1}段目!` : "大斬り!") : sweep ? "薙ぎ払い!" : p.weapon === "spear" ? "突き!" : undefined);
+      if (iai || rush) p.attackHitBoss = true;
+      const knockDir = rush
+        ? ((b.x + b.w / 2 >= cx ? 1 : -1) as 1 | -1) : p.dir;
+      this.damageBoss(spec.dmg, knockDir, hitLabel);
     }
     // Katana / spear also smash crates (and light trap crates) in arc.
-    this.hitCratesInBox(hitX0, hitX1, p.y - yPad, p.y + p.h + 10);
+    this.hitCratesInBox(hitX0, hitX1, p.y - yPad, p.y + p.h + yPadBottom);
     if (hitAny) {
       this.sfx.hit(finisher || sweep);
       if (finisher || sweep) this.shake = Math.max(this.shake, 5);
     }
+  }
+
+  /** 切りおろし landing: a sword wave runs along the floor ahead. */
+  private spawnSwordWave() {
+    const p = this.p;
+    this.pProjectiles.push({
+      kind: "wave",
+      x: p.x + p.w / 2 + p.dir * 52,
+      y: p.y + p.h - 24,
+      vx: p.dir * SWORD_WAVE.speed, vy: 0,
+      life: 0, fuse: 0, dir: p.dir, dmg: SWORD_WAVE.dmg,
+      travelled: 0, hitEnemies: new Set(), hitBoss: false,
+    });
+    this.texts.push({
+      x: p.x + p.w / 2 + p.dir * 64, y: p.y - 14,
+      text: "剣撃波!", color: "#bfe3ff", life: 0,
+    });
   }
 
   private firePlayerGun() {
@@ -2237,15 +2880,20 @@ export class Game {
     const p = this.p;
     const sx = p.x + p.w / 2 + p.dir * 24;
     const sy = p.y + 14;
-    // Power levels throw more bombs at once, fanned out.
+    // Lv0-2 throw one bomb; Lv3 throws two in a small fan (spread in
+    // launch speed / arc so they land apart). Radius / blast count
+    // follow the level (Lv1 wider, Lv2 double blast, Lv3 both).
     const count = bombCountFor(this.powerLevel);
     for (let i = 0; i < count; i++) {
-      const t = i - (count - 1) / 2;
+      const t = count === 1 ? 0 : i - (count - 1) / 2;
       this.pProjectiles.push({
-        kind: "bomb", x: sx + p.dir * t * 10, y: sy,
-        vx: p.dir * (440 + t * 95) + p.vx * 0.32,
-        vy: -500 + Math.abs(t) * 55,
-        life: 0, fuse: 1.15 + Math.abs(t) * 0.08, dir: p.dir, dmg: 5,
+        kind: "bomb", x: sx, y: sy,
+        vx: p.dir * (440 + t * 82) + p.vx * 0.32,
+        vy: -500 - Math.abs(t) * 26 - t * 14,
+        life: 0, fuse: 1.15, dir: p.dir, dmg: 5,
+        blastRadius: bombRadiusFor(this.powerLevel),
+        visualScale: bombVisualScaleFor(this.powerLevel),
+        burstsLeft: bombBurstsFor(this.powerLevel),
       });
     }
     p.bombCd = BOMB_COOLDOWN;
@@ -2253,29 +2901,36 @@ export class Game {
     this.emitHud();
   }
 
-  private explodeBomb(x: number, y: number) {
+  private explodeBomb(x: number, y: number, radius: number, dmg = 5) {
     this.sfx.explosion();
-    this.shake = Math.max(this.shake, 8);
-    this.burst(x, y, "#f5a623", 34, 420);
-    this.burst(x, y, "#e67e22", 24, 300);
-    this.burst(x, y - 8, "rgba(90,84,78,0.9)", 18, 170);
-    this.burst(x, y, "#ffd75e", 16, 520);
-    this.texts.push({ x, y: y - 34, text: "爆発!", color: "#ffb35e", life: 0 });
+    // Particle count / speed / shake scale with the blast so a
+    // levelled-up explosion also looks bigger, not just hits wider.
+    const f = radius / BOMB_RADII[0];
+    const sp = Math.sqrt(f);
+    this.shake = Math.max(this.shake, 8 + (f - 1) * 4);
+    this.burst(x, y, "#f5a623", Math.round(34 * f), 420 * sp);
+    this.burst(x, y, "#e67e22", Math.round(24 * f), 300 * sp);
+    this.burst(x, y - 8, "rgba(90,84,78,0.9)", Math.round(18 * f), 170 * sp);
+    this.burst(x, y, "#ffd75e", Math.round(16 * f), 520 * sp);
+    this.texts.push({
+      x, y: y - 34, text: dmg < 5 ? "二度目の爆発!" : "爆発!",
+      color: "#ffb35e", life: 0,
+    });
     // AoE damage to every enemy (and the boss) in radius. No self-damage.
     for (const e of this.enemies) {
       if (e.state === "dead") continue;
       const dx = e.x + e.w / 2 - x;
       const dy = e.y + e.h / 2 - y;
-      if (dx * dx + dy * dy <= BOMB_RADIUS * BOMB_RADIUS) {
-        this.damageEnemy(e, 5, dx >= 0 ? 1 : -1, 520, -330, "爆発 5");
+      if (dx * dx + dy * dy <= radius * radius) {
+        this.damageEnemy(e, dmg, dx >= 0 ? 1 : -1, 520, -330, `爆発 ${dmg}`);
       }
     }
     const b = this.boss;
     if (b && b.state !== "dead" && b.state !== "idle") {
       const dx = b.x + b.w / 2 - x;
       const dy = b.y + b.h / 2 - y;
-      if (dx * dx + dy * dy <= (BOMB_RADIUS + 26) * (BOMB_RADIUS + 26)) {
-        this.damageBoss(5, dx >= 0 ? 1 : -1, "爆発 5");
+      if (dx * dx + dy * dy <= (radius + 26) * (radius + 26)) {
+        this.damageBoss(dmg, dx >= 0 ? 1 : -1, `爆発 ${dmg}`);
       }
     }
     // The blast also smashes wooden crates caught in the radius and
@@ -2287,16 +2942,40 @@ export class Game {
       const nearY = Math.max(s.y, Math.min(y, s.y + s.h));
       const dx = nearX - x;
       const dy = nearY - y;
-      if (dx * dx + dy * dy <= BOMB_RADIUS * BOMB_RADIUS) {
+      if (dx * dx + dy * dy <= radius * radius) {
         if (c.trap) this.igniteTrap(c, TRAP_CHAIN_FUSE_SEC);
         else this.breakCrate(c);
       }
     }
   }
 
+  /**
+   * Detonate a bomb projectile at its current spot. Returns true when
+   * the projectile is spent. With a blast still in reserve (Lv2+
+   * double blast) the cracked core stays in play instead: it drops /
+   * rests where it burst, sparks for BOMB_SECOND_BLAST_DELAY, then
+   * bursts again for BOMB_SECOND_BLAST_DMG at the same radius.
+   */
+  private detonateBomb(pr: PProjectile, yOff = 0): boolean {
+    this.explodeBomb(pr.x, pr.y + yOff, pr.blastRadius ?? BOMB_RADII[0], pr.dmg);
+    pr.burstsLeft = (pr.burstsLeft ?? 1) - 1;
+    if (pr.burstsLeft <= 0) return true;
+    pr.lingering = true;
+    pr.dmg = BOMB_SECOND_BLAST_DMG;
+    pr.fuse = BOMB_SECOND_BLAST_DELAY;
+    pr.vx = 0;
+    pr.vy = Math.min(pr.vy, 60);
+    pr.visualScale = (pr.visualScale ?? 1) * 0.82;
+    return false;
+  }
+
   private updatePProjectiles(dt: number) {
     for (const pr of this.pProjectiles) {
       pr.life += dt;
+      if (pr.kind === "wave") {
+        this.updateSwordWave(pr, dt);
+        continue;
+      }
       if (pr.kind === "bomb") {
         pr.vy += 1150 * dt;
         pr.fuse -= dt;
@@ -2306,75 +2985,283 @@ export class Game {
       for (let i = 0; i < steps && !done; i++) {
         pr.x += (pr.vx * dt) / steps;
         pr.y += (pr.vy * dt) / steps;
-        if (this.pointInSolid(pr.x, pr.y, pr.kind === "bomb")) {
-          if (pr.kind === "bomb") this.explodeBomb(pr.x, pr.y - 6);
-          else {
+        if (pr.kind === "bomb"
+          ? this.pointInSolid(pr.x, pr.y, true)
+          : this.circleHitsSolid(pr.x, pr.y, PROJECTILE_SIZE.bulletHitRadius)) {
+          if (pr.kind === "bomb") {
+            // A lingering core resting on the floor just waits out
+            // its second-blast fuse; a fresh bomb detonates.
+            if (pr.lingering) {
+              pr.vy = 0;
+              const s = this.solidAt(pr.x, pr.y);
+              if (s) pr.y = (s.slope ? slopeSurfaceY(s, pr.x) : s.y) - 10;
+            }
+            else done = this.detonateBomb(pr, -6);
+          } else {
             // A matchlock ball smashes the wooden crate it strikes
             // (or lights a trap crate); other terrain just sparks.
-            const hitSolid = this.solidAt(pr.x, pr.y);
+            const hitSolid = this.circleHitsSolid(
+              pr.x, pr.y, PROJECTILE_SIZE.bulletHitRadius);
             const crate = hitSolid ? this.crateBySolid.get(hitSolid) : undefined;
             if (crate && (crate.state === "intact" || crate.state === "falling")) {
               if (crate.trap) this.igniteTrap(crate);
               else this.breakCrate(crate);
             }
             else this.burst(pr.x, pr.y, "#ffd75e", 7, 170);
+            done = true;
           }
-          done = true;
           break;
         }
+        if (pr.lingering) break; // core only waits for its fuse now
         for (const e of this.enemies) {
           if (e.state === "dead") continue;
-          if (pr.x > e.x - 3 && pr.x < e.x + e.w + 3 &&
-              pr.y > e.y - 3 && pr.y < e.y + e.h + 3) {
-            if (pr.kind === "bomb") this.explodeBomb(pr.x, pr.y);
+          const hitR = pr.kind === "bullet" ? PROJECTILE_SIZE.bulletHitRadius : 3;
+          if (pr.x > e.x - hitR && pr.x < e.x + e.w + hitR &&
+              pr.y > e.y - hitR && pr.y < e.y + e.h + hitR) {
+            if (pr.kind === "bomb") done = this.detonateBomb(pr);
             else {
               this.damageEnemy(e, pr.dmg, pr.dir, 340, -150, `鉄砲 ${pr.dmg}`);
               this.sfx.hit(true);
+              done = true;
             }
-            done = true;
             break;
           }
         }
         if (done) break;
         const b = this.boss;
+        const bossHitR = pr.kind === "bullet" ? PROJECTILE_SIZE.bulletHitRadius : 3;
         if (b && b.state !== "dead" && b.state !== "idle" &&
-            pr.x > b.x - 3 && pr.x < b.x + b.w + 3 &&
-            pr.y > b.y - 3 && pr.y < b.y + b.h + 3) {
-          if (pr.kind === "bomb") this.explodeBomb(pr.x, pr.y);
+            pr.x > b.x - bossHitR && pr.x < b.x + b.w + bossHitR &&
+            pr.y > b.y - bossHitR && pr.y < b.y + b.h + bossHitR) {
+          if (pr.kind === "bomb") done = this.detonateBomb(pr);
           else {
             this.damageBoss(pr.dmg, pr.dir, `鉄砲 ${pr.dmg}`);
             this.sfx.hit(true);
+            done = true;
           }
-          done = true;
         }
       }
       if (done) pr.life = 99;
       else if (pr.kind === "bomb" && pr.fuse <= 0) {
-        this.explodeBomb(pr.x, pr.y);
-        pr.life = 99;
+        if (this.detonateBomb(pr)) pr.life = 99;
       }
       if (pr.y > VIEW_H + 80 || pr.x < -80 || pr.x > this.level.worldW + 80) pr.life = 99;
     }
     this.pProjectiles = this.pProjectiles.filter((pr) => pr.life < 90 && pr.life < 6);
   }
 
-  /** Katana / spear vs projectiles: arrows and shuriken cuttable; bullets not. */
-  private cutProjectiles() {
+  /**
+   * Sword wave （剣撃波）: runs horizontally hugging the floor,
+   * piercing each enemy / the boss once, until it has travelled
+   * SWORD_WAVE.range. Walls stop it dead (2026-12-30 — it used to
+   * climb 1-tile steps and cut through crates): the leading edge
+   * probes ahead in substeps, and any non-one-way solid whose face
+   * rises more than a small step (14px) into the wave's ~52px body
+   * extinguishes it on contact. A crate in the way is smashed (a
+   * trap crate lit) as the wave dies there; barrels and gates just
+   * stop it. Slopes are floor — the wave climbs and descends them
+   * (the surface under it is exempt from the wall test), but the
+   * vertical face at a slope's high end blocks it like any wall.
+   * Roofs and one-way platforms (incl. falling / moving floors)
+   * never block horizontally: running on top, the wave follows
+   * their surface; running underneath, it passes below them (and
+   * in front of the background plaster wall under a roof). Over a
+   * pit it falls; touching water extinguishes it.
+   */
+  private updateSwordWave(pr: PProjectile, dt: number) {
+    const step = Math.abs(pr.vx) * dt;
+    pr.travelled = (pr.travelled ?? 0) + step;
+    if ((pr.travelled ?? 0) > SWORD_WAVE.range) { pr.life = 99; return; }
+    const STEP_UP = 14; // tallest lip the wave rolls over
+    const BODY_H = 52; // wave body height above its feet line
+    const sub = 4;
+    for (let i = 0; i < sub; i++) {
+      const feetY = pr.y + 24;
+      const nextX = pr.x + (pr.vx * dt) / sub;
+      const probeX = nextX + pr.dir * 12; // leading edge of the crescent
+      // Wall test: a solid face entering the wave's body. The floor
+      // the wave is standing on (surface at its centre within 20px
+      // of the feet — flat ground, a slope being climbed, a roof /
+      // platform top) is exempt; everything else that rises more
+      // than STEP_UP into the body is a wall. One-way solids never
+      // block. Among blockers the lowest face wins, so a crate stack
+      // breaks its bottom crate.
+      // Standing on a slope, the flat ledge at its top is the slope's
+      // continuation, not a wall — even though the probe reaches it
+      // while the feet are still climbing (steep slope: 24px below).
+      let slopeContinuationTop: number | null = null;
+      for (const sol of this.solids()) {
+        if (!sol.slope || pr.x < sol.x || pr.x > sol.x + sol.w) continue;
+        if (Math.abs(slopeSurfaceY(sol, pr.x) - feetY) > 20) continue;
+        slopeContinuationTop = slopeSurfaceY(
+          sol, Math.max(sol.x, Math.min(sol.x + sol.w, probeX)));
+      }
+      let blocker: Solid | null = null;
+      let blockerTop = -Infinity;
+      for (const sol of this.solids()) {
+        if (sol.oneWay) continue;
+        if (probeX < sol.x || probeX > sol.x + sol.w) continue;
+        const top = sol.slope ? slopeSurfaceY(sol, probeX) : sol.y;
+        if (top >= feetY - STEP_UP) continue; // floor / small lip
+        if (slopeContinuationTop !== null && top >= slopeContinuationTop - 4)
+          continue; // ledge continuing the slope being climbed
+        if (sol.y + sol.h <= feetY - BODY_H) continue; // overhead, pass under
+        if (pr.x >= sol.x && pr.x <= sol.x + sol.w) {
+          const hereTop = sol.slope ? slopeSurfaceY(sol, pr.x) : sol.y;
+          if (Math.abs(hereTop - feetY) <= 20) continue; // standing on it
+        }
+        if (sol.slope) {
+          // Entering a slope at its low (feather) end is climbing,
+          // even though the surface 12px ahead already rises steeply;
+          // only the high end's vertical face is a wall.
+          const edgeX = pr.dir > 0 ? sol.x : sol.x + sol.w;
+          const edgeTop = slopeSurfaceY(sol, edgeX);
+          if (edgeTop >= feetY - STEP_UP && edgeTop <= feetY + 20) continue;
+        }
+        if (top > blockerTop) { blocker = sol; blockerTop = top; }
+      }
+      if (blocker) {
+        // Die at the face. A crate is smashed (trap crate lit) by
+        // the impact; the wave itself goes no further.
+        const crate = this.crateBySolid.get(blocker);
+        if (crate && (crate.state === "intact" || crate.state === "falling")) {
+          if (crate.trap) this.igniteTrap(crate);
+          else this.breakCrate(crate);
+        }
+        this.burst(probeX, pr.y, "#bfe3ff", 12, 220);
+        this.burst(probeX, pr.y + 14, "rgba(160,220,255,0.9)", 8, 150);
+        pr.life = 99;
+        return;
+      }
+      pr.x = nextX;
+      // Water extinguishes the wave once its feet reach the surface
+      // (running on a bridge / platform above the water is fine).
+      for (const h of this.level.hazards) {
+        if (h.kind !== "water") continue;
+        if (pr.x > h.x && pr.x < h.x + h.w && feetY >= h.y - 6 && feetY < h.y + h.h) {
+          this.burst(pr.x, h.y, "#bfe3ff", 12, 190);
+          this.burst(pr.x, h.y - 4, "rgba(255,255,255,0.9)", 8, 130);
+          pr.life = 99;
+          return;
+        }
+      }
+      // Hug the floor: nearest surface top to the feet line. One-way
+      // tops well above the feet are not snapped up to (the wave
+      // passes underneath); a slope surface above the feet is the
+      // hill being climbed and is followed.
+      let bestTop: number | null = null;
+      for (const sol of this.solids()) {
+        if (pr.x < sol.x - 4 || pr.x > sol.x + sol.w + 4) continue;
+        const top = sol.slope
+          ? slopeSurfaceY(sol, Math.max(sol.x, Math.min(sol.x + sol.w, pr.x)))
+          : sol.y;
+        if (top < feetY - 72 || top > feetY + 120) continue;
+        if (sol.oneWay && top < feetY - STEP_UP) continue;
+        if (!sol.slope && !sol.oneWay && top < feetY - STEP_UP) continue;
+        if (bestTop === null || Math.abs(top - feetY) < Math.abs(bestTop - feetY))
+          bestTop = top;
+      }
+      if (bestTop !== null) {
+        const targetY = bestTop - 24;
+        if (targetY <= pr.y) {
+          pr.y = targetY; // level / uphill: snap so steep slopes hold
+        } else {
+          // Downhill / ledge: follow down fast, but as a fall, so a
+          // drop reads as the wave pouring off the edge.
+          pr.y = Math.min(targetY, pr.y + 1400 * (dt / sub));
+        }
+        pr.vy = 0;
+      } else {
+        pr.vy += 1500 * (dt / sub);
+        pr.y += pr.vy * (dt / sub);
+        if (pr.y > VIEW_H + 60) { pr.life = 99; return; }
+      }
+    }
+    if (Math.random() < 0.8) {
+      this.particles.push({
+        x: pr.x - pr.dir * 14, y: pr.y + 16,
+        vx: -pr.dir * 60, vy: -70 - Math.random() * 60,
+        life: 0, maxLife: 0.3, color: "rgba(160,220,255,0.85)", size: 3, grav: 300,
+      });
+    }
+    // Pierce: cut each enemy / the boss once as it passes through.
+    for (const e of this.enemies) {
+      if (e.state === "dead" || pr.hitEnemies?.has(e)) continue;
+      if (pr.x > e.x - 16 && pr.x < e.x + e.w + 16 &&
+          pr.y + 26 > e.y && pr.y - 26 < e.y + e.h) {
+        pr.hitEnemies?.add(e);
+        this.damageEnemy(e, pr.dmg, pr.dir, 300, -180, `剣撃波 ${pr.dmg}`);
+        this.sfx.hit(true);
+      }
+    }
+    const b = this.boss;
+    if (b && b.state !== "dead" && b.state !== "idle" && !pr.hitBoss &&
+        pr.x > b.x - 16 && pr.x < b.x + b.w + 16 &&
+        pr.y + 26 > b.y && pr.y - 26 < b.y + b.h) {
+      pr.hitBoss = true;
+      this.damageBoss(pr.dmg, pr.dir, `剣撃波 ${pr.dmg}`);
+      this.sfx.hit(true);
+    }
+  }
+
+  /**
+   * Katana / spear vs projectiles. Arrows and shuriken are batted
+   * back （はじき返し） in the player's facing direction — the way the
+   * swing points, which is normally back at the shooter — and deal
+   * 2 damage to the first enemy or boss they hit, but only once the
+   * katana reaches Lv2 (KATANA_REFLECT_LEVEL); at katana Lv0-1 they
+   * are merely cut down （斬り落とし）, like kunai at every level.
+   * The spear only ever cuts them down, in every form — the 突進
+   * spin covers both sides, so it cuts down projectiles arriving
+   * from behind too, but never bats any of them back. Bullets and
+   * fire cannot be touched.
+   */
+  private reflectProjectiles() {
     const p = this.p;
     const stage = this.combo()[p.attackStage];
     if (!stage) return;
+    const canReflect = p.weapon === "katana" &&
+      this.powerLevel >= KATANA_REFLECT_LEVEL;
+    const rush = p.weapon === "spear" && stage.spearKind === "spearRush";
     const cx = p.x + p.w / 2;
-    const hitX0 = p.dir > 0 ? cx - 14 : cx - stage.range - 8;
-    const hitX1 = p.dir > 0 ? cx + stage.range + 8 : cx + 14;
+    const hitX0 = rush ? cx - stage.range - 8
+      : p.dir > 0 ? cx - 14 : cx - stage.range - 8;
+    const hitX1 = rush ? cx + stage.range + 8
+      : p.dir > 0 ? cx + stage.range + 8 : cx + 14;
+    // Same vertical reach as the melee band: the spear sweep / rush
+    // spin and the rising katana moves reach projectiles well above
+    // the head too.
+    const yTop = stage.spearKind === "spearSweep" ? 104
+      : rush ? 88
+      : stage.kind === "rising" ? 80
+      : stage.kind === "up" ? 64
+      : stage.kind === "down" ? 58
+      : stage.kind === "iai" ? 54
+      : 40;
     for (const pr of this.projectiles) {
       if (pr.kind === "bullet" || pr.kind === "fire" || pr.stuckT > 0) continue;
-      if (pr.x < hitX0 || pr.x > hitX1) continue;
-      if (pr.y < p.y - 40 || pr.y > p.y + p.h + 14) continue;
-      pr.life = 99;
+      if (pr.reflected) continue;
+      const catchR = projectileHitRadius(pr.kind);
+      if (pr.x < hitX0 - catchR || pr.x > hitX1 + catchR) continue;
+      if (pr.y < p.y - yTop - catchR || pr.y > p.y + p.h + 14 + catchR) continue;
       this.sfx.deflect();
-      this.burst(pr.x, pr.y, "#ffe9a8", 10, 230);
-      this.burst(pr.x, pr.y, "#bfe3ff", 6, 170);
-      this.texts.push({ x: pr.x, y: pr.y - 16, text: "斬り落とし!", color: "#ffe9a8", life: 0 });
+      this.burst(pr.x, pr.y, "#ffe9a8", 12, 260);
+      this.burst(pr.x, pr.y, "#bfe3ff", 7, 190);
+      if (pr.kind === "kunai" || !canReflect) {
+        pr.life = 99;
+        this.texts.push({ x: pr.x, y: pr.y - 16, text: "斬り落とし!", color: "#ffe9a8", life: 0 });
+        continue;
+      }
+      // Turn it around: fast, nearly flat, slight upward arc so it
+      // carries back across the gap to the shooter. (Katana only —
+      // the spear never reaches this branch.)
+      const reflectDir = p.dir;
+      pr.reflected = true;
+      pr.dmg = 2;
+      pr.life = 0;
+      pr.vx = reflectDir * (pr.kind === "arrow" ? 740 : 700);
+      pr.vy = pr.kind === "arrow" ? -150 : -46;
+      this.texts.push({ x: pr.x, y: pr.y - 18, text: "はじき返し!", color: "#ffd75e", life: 0 });
     }
     this.projectiles = this.projectiles.filter((pr) => pr.life < 90);
   }
@@ -2395,10 +3282,148 @@ export class Game {
     return this.solids().find((s) => this.pointInBody(s, x, y));
   }
 
+  /**
+   * First solid a projectile circle (centre + hit radius) touches,
+   * sampled at the centre and 8 points on the rim — enough for the
+   * enlarged bullet / arrow / shuriken radii against tile terrain
+   * and slope bodies without a full circle-vs-polygon test.
+   */
+  private circleHitsSolid(x: number, y: number, r: number): Solid | undefined {
+    if (r <= 0) return this.solidAt(x, y);
+    for (const sol of this.solids()) {
+      if (x + r < sol.x || x - r > sol.x + sol.w ||
+          y + r < sol.y || y - r > sol.y + sol.h) continue;
+      if (this.pointInBody(sol, x, y)) return sol;
+      for (let i = 0; i < 8; i++) {
+        const a = (i / 8) * Math.PI * 2;
+        if (this.pointInBody(sol, x + Math.cos(a) * r, y + Math.sin(a) * r))
+          return sol;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Terrain contact for an arrow: probes along the front half of the
+   * shaft (tip first), so the head reaches the surface before the
+   * arrow stops — a centre-circle test stopped it with the head
+   * already buried past the surface or floating short of it.
+   */
+  private arrowSolidHit(pr: Projectile): Solid | undefined {
+    const sp = Math.hypot(pr.vx, pr.vy) || 1;
+    const ux = pr.vx / sp, uy = pr.vy / sp;
+    for (const s of [PROJECTILE_SIZE.arrowTip, 20, 14, 8, 2]) {
+      const sol = this.solidAt(pr.x + ux * s, pr.y + uy * s);
+      if (sol) return sol;
+    }
+    return undefined;
+  }
+
+  /**
+   * Stick an arrow into the solid it just hit: walk back along the
+   * shaft from the tip to the exact surface crossing, park the head's
+   * base there (head buried, shaft + fletching out), freeze the flight
+   * angle, and remember the entry point / surface tangent for the
+   * crack drawing. Anchored to the solid so moving platforms and
+   * falling crates carry it. No hitbox while stuck (updateProjectiles
+   * skips it, reflectProjectiles too).
+   */
+  private stickArrow(pr: Projectile, hitSolid: Solid) {
+    const sp = Math.hypot(pr.vx, pr.vy) || 1;
+    const ux = pr.vx / sp, uy = pr.vy / sp;
+    let entryS = PROJECTILE_SIZE.arrowTip;
+    let inside = false;
+    for (let s = PROJECTILE_SIZE.arrowTip; s >= -2; s -= 1) {
+      if (this.pointInBody(hitSolid, pr.x + ux * s, pr.y + uy * s)) {
+        inside = true;
+        entryS = s;
+      } else if (inside) break;
+    }
+    // The surface crossing lies between the last inside sample
+    // (entryS) and the first outside one behind it (entryS - 1).
+    const entryDist = entryS - 0.5;
+    const entryX = pr.x + ux * entryDist;
+    const entryY = pr.y + uy * entryDist;
+    // Surface tangent for the entry crack: slope line on a slope,
+    // vertical on a side face, horizontal on a top / underside.
+    let tangent = 0;
+    if (hitSolid.slope &&
+        entryY <= slopeSurfaceY(hitSolid,
+          Math.max(hitSolid.x, Math.min(hitSolid.x + hitSolid.w, entryX))) + 6) {
+      tangent = Math.atan2(hitSolid.slope.right - hitSolid.slope.left, hitSolid.w);
+    } else {
+      const dl = Math.abs(entryX - hitSolid.x);
+      const dr = Math.abs(entryX - (hitSolid.x + hitSolid.w));
+      const dtp = Math.abs(entryY - hitSolid.y);
+      const db = Math.abs(entryY - (hitSolid.y + hitSolid.h));
+      if (Math.min(dl, dr) < Math.min(dtp, db)) tangent = Math.PI / 2;
+    }
+    pr.entryX = entryX;
+    pr.entryY = entryY;
+    pr.entryTangent = tangent;
+    pr.entryColor = hitSolid.kind === "stone" ? "rgba(40,46,56,0.6)"
+      : hitSolid.kind === "ground" ? "rgba(74,56,38,0.6)"
+      : "rgba(74,48,24,0.65)";
+    pr.x = entryX - ux * ARROW_HEAD_BASE;
+    pr.y = entryY - uy * ARROW_HEAD_BASE;
+    pr.stuckAngle = Math.atan2(uy, ux);
+    pr.stuckAge = 0;
+    pr.stuckT = STUCK_ARROW_SEC;
+    pr.vx = 0;
+    pr.vy = 0;
+    pr.stuckSolid = hitSolid;
+    pr.stuckDx = pr.x - hitSolid.x;
+    pr.stuckDy = pr.y - hitSolid.y;
+    pr.entryDx = entryX - hitSolid.x;
+    pr.entryDy = entryY - hitSolid.y;
+    pr.stuckGate = this.gateSolids.includes(hitSolid) ||
+      (this.level.goalKind === "gate" &&
+        Math.abs(hitSolid.x - (this.level.goalX - 12)) < 1 &&
+        Math.abs(hitSolid.y - (this.level.goalY - 196)) < 1);
+    // Impact chips: dirt / stone dust / wood splinters.
+    this.burst(entryX, entryY,
+      hitSolid.kind === "stone" ? "#9aa5b1"
+        : hitSolid.kind === "ground" ? "#a97a42" : "#c9a86a",
+      7, 130);
+    // Cap: sticking past MAX_STUCK_ARROWS removes the oldest stuck one.
+    const stuck = this.projectiles.filter(
+      (q) => q.kind === "arrow" && q.stuckT > 0 && q.life < 90);
+    while (stuck.length > MAX_STUCK_ARROWS) {
+      let oldest: Projectile | undefined;
+      for (const q of stuck) {
+        if (q !== pr && (!oldest || q.stuckT < oldest.stuckT)) oldest = q;
+      }
+      if (!oldest) break;
+      oldest.life = 99;
+      stuck.splice(stuck.indexOf(oldest), 1);
+    }
+  }
+
   private updateProjectiles(dt: number) {
     const p = this.p;
     for (const pr of this.projectiles) {
-      if (pr.stuckT > 0) { pr.stuckT -= dt; continue; }
+      if (pr.stuckT > 0) {
+        pr.stuckT -= dt;
+        pr.stuckAge = (pr.stuckAge ?? 0) + dt;
+        const sol = pr.stuckSolid;
+        if (sol) {
+          const crate = this.crateBySolid.get(sol);
+          const dyn = this.dynPlatforms.find((d) => d.solid === sol);
+          const gateGone = pr.stuckGate &&
+            !this.gateSolids.includes(sol) &&
+            !(this.level.goalKind === "gate" && this.goalOpenT < 0.6);
+          if (crate?.state === "broken" || dyn?.state === "gone" || gateGone) {
+            pr.life = 99;
+          } else {
+            // Ride along with a moving platform / falling crate.
+            pr.x = sol.x + (pr.stuckDx ?? 0);
+            pr.y = sol.y + (pr.stuckDy ?? 0);
+            pr.entryX = sol.x + (pr.entryDx ?? 0);
+            pr.entryY = sol.y + (pr.entryDy ?? 0);
+          }
+        }
+        continue;
+      }
       pr.life += dt;
       if (pr.kind === "arrow") pr.vy += 880 * dt;
       else if (pr.kind === "shuriken") { pr.vy += 90 * dt; pr.rot += dt * 26; }
@@ -2418,7 +3443,12 @@ export class Game {
       for (let i = 0; i < steps; i++) {
         pr.x += (pr.vx * dt) / steps;
         pr.y += (pr.vy * dt) / steps;
-        const hitSolid = this.solidAt(pr.x, pr.y);
+        // Enlarged projectiles hit terrain with their hit radius;
+        // an arrow probes along its shaft instead (arrowSolidHit) so
+        // it sticks with the head just buried in the surface.
+        const hitSolid = pr.kind === "arrow"
+          ? this.arrowSolidHit(pr)
+          : this.circleHitsSolid(pr.x, pr.y, projectileHitRadius(pr.kind));
         if (hitSolid) {
           const trapCrate = this.crateBySolid.get(hitSolid);
           if (trapCrate?.trap &&
@@ -2437,18 +3467,49 @@ export class Game {
             );
             else this.burst(pr.x, pr.y, "#f5a623", 12, 200);
           } else if (pr.kind === "arrow") {
-            pr.stuckT = 1.6; // sticks into wood / earth, then fades
-            pr.x -= pr.vx * 0.012;
-            pr.y -= pr.vy * 0.012;
+            this.stickArrow(pr, hitSolid);
           } else {
             pr.life = 99;
             this.burst(pr.x, pr.y, pr.kind === "bullet" ? "#ffd75e" : "#cfd8e2", 6, 150);
           }
           break;
         }
-        // Player hit (slightly forgiving box)
-        if (!p.dead && pr.x > p.x + 5 && pr.x < p.x + p.w - 5 &&
-            pr.y > p.y + 4 && pr.y < p.y + p.h - 2) {
+        if (pr.reflected) {
+          // Batted-back arrow / shuriken: hits enemies and bosses
+          // for 2, never the player.
+          const dir = (pr.vx >= 0 ? 1 : -1) as 1 | -1;
+          let hit = false;
+          const hitR = projectileHitRadius(pr.kind);
+          for (const e of this.enemies) {
+            if (e.state === "dead") continue;
+            if (pr.x > e.x - hitR && pr.x < e.x + e.w + hitR &&
+                pr.y > e.y - hitR && pr.y < e.y + e.h + hitR) {
+              this.damageEnemy(e, pr.dmg ?? 2, dir, 300, -140,
+                pr.kind === "arrow" ? "返し矢 2" : "返し手裏剣 2");
+              this.sfx.hit(true);
+              hit = true;
+              break;
+            }
+          }
+          const b = this.boss;
+          if (!hit && b && b.state !== "dead" && b.state !== "idle" &&
+              pr.x > b.x - hitR && pr.x < b.x + b.w + hitR &&
+              pr.y > b.y - hitR && pr.y < b.y + b.h + hitR) {
+            this.damageBoss(pr.dmg ?? 2, dir,
+              pr.kind === "arrow" ? "返し矢 2" : "返し手裏剣 2");
+            this.sfx.hit(true);
+            hit = true;
+          }
+          if (hit) { pr.life = 99; break; }
+          continue;
+        }
+        // Player hit: the old forgiving inset box, expanded by the
+        // projectile's hit radius so the bigger drawing connects
+        // where it looks like it should (still forgiving vs the
+        // shuriken's 17.5px drawn radius).
+        const hitR = projectileHitRadius(pr.kind);
+        if (!p.dead && pr.x > p.x + 5 - hitR && pr.x < p.x + p.w - 5 + hitR &&
+            pr.y > p.y + 4 - hitR && pr.y < p.y + p.h - 2 + hitR) {
           pr.life = 99;
           this.damagePlayer(pr.x - Math.sign(pr.vx) * 30, 1);
           break;
@@ -2457,7 +3518,8 @@ export class Game {
       if (pr.y > VIEW_H + 60 || pr.x < -60 || pr.x > this.level.worldW + 60) pr.life = 99;
     }
     this.projectiles = this.projectiles.filter(
-      (pr) => pr.life < 90 && pr.life < 6 && pr.stuckT >= 0,
+      (pr) => pr.life < 90 && pr.stuckT >= 0 &&
+        (pr.stuckT > 0 || pr.life < 6),
     );
   }
 
@@ -2510,13 +3572,23 @@ export class Game {
 
   private damagePlayer(fromX: number, dmg: number) {
     const p = this.p;
-    if (p.invincible > 0 || p.dead || this.phase !== "playing") return;
+    // attackInvincibleT is the 居合 / 突進 dash window only (recovery
+    // is vulnerable); water / hole deaths bypass this entirely.
+    if (p.invincible > 0 || p.attackInvincibleT > 0 || p.dead ||
+        this.phase !== "playing") return;
     p.hp -= dmg;
     // Taking damage never reduces the koban wallet; only game over
     // halves it (applyGameOverKobanLoss).
     p.invincible = 1.25;
     p.hurtT = 0.38;
     p.attackStage = -1;
+    p.attackKind = null;
+    p.attackDive = false;
+    p.scriptedAir = false;
+    p.attackInvincibleT = 0;
+    p.attackDashEnded = false;
+    // attackHeld deliberately survives: still holding the button
+    // resumes the form once hurtT clears.
     p.vx = (p.x + p.w / 2 < fromX ? -1 : 1) * 300;
     p.vy = -330;
     p.grounded = false;
@@ -2565,6 +3637,11 @@ export class Game {
     p.dead = true;
     p.deadT = cause === "hole" ? 0.7 : 0;
     p.attackStage = -1;
+    p.attackKind = null;
+    p.attackDive = false;
+    p.scriptedAir = false;
+    p.attackInvincibleT = 0;
+    p.attackDashEnded = false;
     p.vx *= 0.3;
     this.shake = Math.max(this.shake, 6);
     this.applyGameOverKobanLoss();
@@ -2802,6 +3879,7 @@ export class Game {
         if (spec.behavior === "melee" || spec.behavior === "spear") {
           if (adx <= spec.attackRange && dy < 84 && e.grounded) {
             e.state = "windup"; e.t = spec.windup; e.vx = 0;
+            e.comboLeft = spec.elite ? 1 : 0; e.comboSecond = false;
           } else if (adx <= 36 && dy >= 84) {
             // Almost directly above/below but out of reach (e.g. player on
             // a low platform overhead): stand guard keeping the current
@@ -2829,7 +3907,8 @@ export class Game {
             this.burst(ecx, e.y + e.h - 2, "#9fb4c8", 7, 120);
             break;
           }
-          const retreatSpeed = spec.behavior === "ninja" ? 215 : spec.behavior === "bow" ? 138 : 78;
+          const retreatSpeed = spec.behavior === "ninja" ? 215
+            : spec.behavior === "bow" ? (spec.elite ? 155 : 138) : 78;
           const retreatVx = -e.dir * retreatSpeed;
           if (adx < spec.minRange && e.grounded &&
               this.isStepSafe(e, this.stepFootX(e, retreatVx, dt))) {
@@ -2845,6 +3924,7 @@ export class Game {
             if (e.grounded) e.vx *= Math.pow(0.001, dt);
             if (e.cooldown <= 0 && e.grounded) {
               e.state = "windup"; e.t = spec.windup; e.vx = 0;
+              e.comboLeft = spec.elite ? 1 : 0; e.comboSecond = false;
               e.aimAngle = Math.atan2(p.y + p.h * 0.45 - (e.y + 30), dx);
             }
           }
@@ -2859,13 +3939,20 @@ export class Game {
             facePlayer();
             e.aimAngle = Math.atan2(p.y + p.h * 0.45 - (e.y + 30), dx);
           }
-        } else if (spec.behavior !== "spear") {
+        } else if (spec.behavior !== "spear" || e.comboSecond) {
+          // Base spear locks its facing in windup; the elite's sweep
+          // windup tracks the player (the sweep itself covers both
+          // sides, so slipping behind does not dodge it either).
           facePlayer();
         }
         if (e.t <= 0) {
           e.state = "strike"; e.struck = false;
-          if (spec.behavior === "melee") { e.t = 0.22; this.sfx.slash(0); }
-          else if (spec.behavior === "spear") { e.t = 0.3; this.sfx.spearThrust(); }
+          if (spec.behavior === "melee") {
+            e.t = 0.22; this.sfx.slash(e.comboSecond ? 1 : 0);
+          } else if (spec.behavior === "spear") {
+            e.t = e.comboSecond ? 0.34 : 0.3;
+            if (e.comboSecond) this.sfx.slash(1); else this.sfx.spearThrust();
+          }
           else if (spec.behavior === "bow") { e.t = 0.2; this.fireArrow(e); }
           else if (spec.behavior === "gun") { e.t = 0.24; this.fireBullet(e); }
           else { e.t = 0.2; this.throwShuriken(e); }
@@ -2874,9 +3961,20 @@ export class Game {
       }
       case "strike": {
         if (spec.behavior === "melee" || spec.behavior === "spear") {
-          const reach = spec.behavior === "spear" ? 178 : spec.attackRange + 26;
-          if (e.grounded) e.vx = e.dir * (spec.behavior === "spear" ? 205 : 150);
-          if (!e.struck && adx < reach && adx > 12 && dy < 84 && Math.sign(dx) === e.dir) {
+          // Elite reach / lunge: katana 100px at 175px/s, spear thrust
+          // 194px at 225px/s, then the sweep: 150px, taller band,
+          // both sides. Base kinds keep their original numbers.
+          const sweep = spec.behavior === "spear" && e.comboSecond;
+          const reach = sweep ? 150
+            : spec.behavior === "spear" ? (spec.elite ? 194 : 178)
+            : spec.attackRange + (spec.elite ? 30 : 26);
+          const lunge = sweep ? 90
+            : spec.behavior === "spear" ? (spec.elite ? 225 : 205)
+            : spec.elite ? 175 : 150;
+          if (e.grounded) e.vx = e.dir * lunge;
+          if (!e.struck && adx < reach && adx > (sweep ? 8 : 12) &&
+              dy < (sweep ? 112 : 84) &&
+              (sweep || Math.sign(dx) === e.dir)) {
             e.struck = true;
             this.damagePlayer(ecx, spec.dmg);
           }
@@ -2884,9 +3982,36 @@ export class Game {
           e.vx *= Math.pow(0.001, dt);
         }
         if (e.t <= 0) {
-          e.state = "recover"; e.t = spec.recover;
-          if (spec.behavior === "gun") this.sfx.reload();
-          e.cooldown = spec.recover + (spec.behavior === "bow" ? 0.7 : spec.behavior === "ninja" ? 0.55 : 0);
+          // Elite combo: chain the second attack straight out of the
+          // first if the player is still in range — katana 2連斬り,
+          // spear thrust -> sweep, bow 2連射 (re-aimed). Being
+          // stunned (damageEnemy) breaks the chain.
+          const chainRange = spec.behavior === "melee" ? spec.attackRange + 42
+            : spec.behavior === "spear" ? 190 : spec.attackRange + 40;
+          const chainDy = spec.behavior === "bow" ? 280
+            : spec.behavior === "spear" ? 112 : 96;
+          if (spec.elite && e.comboLeft > 0 && !p.dead && e.grounded &&
+              adx <= chainRange && dy < chainDy &&
+              (spec.behavior !== "bow" || adx >= 24)) {
+            e.comboLeft--;
+            e.comboSecond = true;
+            e.state = "windup";
+            e.t = spec.comboWindup ?? 0.3;
+            e.vx = 0;
+            facePlayer();
+            e.aimAngle = Math.atan2(p.y + p.h * 0.45 - (e.y + 30), dx);
+            this.texts.push({
+              x: ecx, y: e.y - 26,
+              text: spec.behavior === "bow" ? "連射!" : spec.behavior === "spear" ? "薙ぎ!" : "二連斬り!",
+              color: "#ffb35e", life: 0,
+            });
+          } else {
+            e.comboLeft = 0;
+            e.comboSecond = false;
+            e.state = "recover"; e.t = spec.recover;
+            if (spec.behavior === "gun") this.sfx.reload();
+            e.cooldown = spec.recover + (spec.behavior === "bow" ? 0.7 : spec.behavior === "ninja" ? 0.55 : 0);
+          }
         }
         break;
       }
@@ -3049,15 +4174,15 @@ export class Game {
     // Same facing deadzone as regular enemies (wider: the boss is bigger),
     // so a player directly overhead doesn't make him flip left-right.
     const facePlayer = () => { b.dir = faceToward(b.dir, dx, 34); };
-    const speedMul = b.phase2 ? 1.3 : 1;
+    const speedMul = b.phase2 ? this.bp("phase2SpeedMultiplier", 1.3) : 1;
 
     if (b.state === "idle") {
       // Trigger: player steps into the arena → gates slam, intro roar.
       if (!p.dead && pcx > bs.arenaLeft + 90) {
         this.bossTriggered = true;
         b.state = "intro";
-        b.t = 1.9;
-        b.introT = 1.9;
+        b.t = this.bp("introSeconds", 1.9);
+        b.introT = b.t;
         facePlayer();
         this.gateSolids = [
           { x: bs.arenaLeft, y: 60, w: 22, h: GROUND_Y - 60, kind: "stone", cap: false },
@@ -3087,21 +4212,21 @@ export class Game {
       case "chase": {
         facePlayer();
         // Summon thresholds first (50% then 25%), capped by living minions.
-        const summonAt = b.summonsDone === 0 ? 0.5 : b.summonsDone === 1 ? 0.25 : -1;
+        const summonAt = b.summonsDone === 0 ? this.bp("summon1HpPercent", 50) / 100 : b.summonsDone === 1 ? this.bp("summon2HpPercent", 25) / 100 : -1;
         const aliveMinions = this.enemies.filter((e) => e.summoned && e.state !== "dead").length;
         if (summonAt > 0 && b.hp <= b.maxHp * summonAt && aliveMinions <= 1) {
           b.state = "summon";
-          b.t = 0.95;
+          b.t = this.bp("summonWindup", 0.95);
           b.vx = 0;
           this.sfx.drum();
           break;
         }
         if (adx <= 128 && dyB < 104) {
           // In range: start the katana combo.
-          b.comboLeft = b.phase2 ? 3 : 2 + (b.pattern % 2);
+          b.comboLeft = b.phase2 ? Math.round(this.bp("comboCountPhase2", 3)) : Math.round(this.bp("comboCount", 2)) + (b.pattern % 2);
           b.attackStep = 0;
           b.state = "windup";
-          b.t = (b.phase2 ? 0.34 : 0.44);
+          b.t = b.phase2 ? this.bp("comboWindupPhase2", 0.34) : this.bp("comboWindup", 0.44);
           b.vx = 0;
         } else if (adx <= 160 && dyB >= 104) {
           // Player almost directly overhead (platform / jump apex): don't
@@ -3110,7 +4235,7 @@ export class Game {
           if (b.t <= 0) {
             b.pattern++;
             b.state = "rainWindup";
-            b.t = b.phase2 ? 0.75 : 0.95;
+            b.t = b.phase2 ? this.bp("rainWindupPhase2", 0.75) : this.bp("rainWindup", 0.95);
             b.vx = 0;
             this.sfx.drum();
           } else {
@@ -3123,19 +4248,19 @@ export class Game {
           const wantDash = b.pattern % 3 === 1 && adx > 260;
           if (wantRain) {
             b.state = "rainWindup";
-            b.t = b.phase2 ? 0.75 : 0.95;
+            b.t = b.phase2 ? this.bp("rainWindupPhase2", 0.75) : this.bp("rainWindup", 0.95);
             b.vx = 0;
             this.sfx.drum();
           } else if (wantDash) {
             b.state = "dashWindup";
-            b.t = b.phase2 ? 0.55 : 0.72;
+            b.t = b.phase2 ? this.bp("dashWindupPhase2", 0.55) : this.bp("dashWindup", 0.72);
             b.vx = 0;
           } else {
             b.t = 0.55; // keep approaching a bit longer
-            b.vx = b.dir * 168 * speedMul;
+            b.vx = b.dir * this.bp("chaseSpeed", 168) * speedMul;
           }
         } else {
-          b.vx = b.dir * 168 * speedMul;
+          b.vx = b.dir * this.bp("chaseSpeed", 168) * speedMul;
         }
         break;
       }
@@ -3162,11 +4287,11 @@ export class Game {
           b.attackStep++;
           if (b.comboLeft > 0 && !p.dead) {
             b.state = "windup";
-            b.t = b.phase2 ? 0.3 : 0.4;
+            b.t = b.phase2 ? this.bp("comboWindupNextPhase2", 0.3) : this.bp("comboWindupNext", 0.4);
             b.vx = 0;
           } else {
             b.state = "recover";
-            b.t = b.phase2 ? 0.62 : 0.85;
+            b.t = b.phase2 ? this.bp("comboRecoverPhase2", 0.62) : this.bp("comboRecover", 0.85);
           }
         }
         break;
@@ -3185,16 +4310,16 @@ export class Game {
         break;
       }
       case "dash": {
-        b.vx = b.dir * 800 * speedMul;
+        b.vx = b.dir * this.bp("dashSpeed", 800) * speedMul;
         if (!b.struck && adx < 52 && Math.abs(p.y - b.y) < 104) {
           b.struck = true;
           this.damagePlayer(bcx, 1);
         }
         const travelled = Math.abs(bcx - b.dashFromX);
         const atEdge = b.x < bs.arenaLeft + 46 || b.x + b.w > bs.arenaRight - 24;
-        if (b.t <= 0 || travelled > 660 || atEdge) {
+        if (b.t <= 0 || travelled > this.bp("dashDistance", 660) || atEdge) {
           b.state = "recover";
-          b.t = b.phase2 ? 0.7 : 0.95;
+          b.t = b.phase2 ? this.bp("dashRecoverPhase2", 0.7) : this.bp("dashRecover", 0.95);
           this.shake = Math.max(this.shake, 3);
           this.burst(bcx, b.y + b.h - 4, "#d8c9a3", 10, 170);
         }
@@ -3205,8 +4330,8 @@ export class Game {
         facePlayer();
         if (b.t <= 0) {
           // Telegraph zones around the player's position, then arrows fall.
-          const zones = b.phase2 ? 9 : 7;
-          const spacing = 82;
+          const zones = Math.round(b.phase2 ? this.bp("rainCountPhase2", 9) : this.bp("rainCount", 7));
+          const spacing = this.bp("rainSpacing", 82);
           const center = pcx + p.vx * 0.25;
           this.rainZones = [];
           for (let i = 0; i < zones; i++) {
@@ -3221,7 +4346,7 @@ export class Game {
             x: bcx, y: b.y - 34, text: "矢の雨!", color: "#ff9a66", life: 0,
           });
           b.state = "recover";
-          b.t = b.phase2 ? 0.8 : 1.05;
+          b.t = b.phase2 ? this.bp("rainRecoverPhase2", 0.8) : this.bp("rainRecover", 1.05);
         }
         break;
       }
@@ -3242,7 +4367,7 @@ export class Game {
               state: "chase", t: 0, flash: 0, animT: 0, struck: false,
               grounded: false, cooldown: 0.8, leapCd: 0, aimAngle: Math.PI,
               retreating: false, turnCd: 0, summoned: true, slopeGrad: 0,
-              homeY: GROUND_Y, chargeT: 0,
+              homeY: GROUND_Y, chargeT: 0, comboLeft: 0, comboSecond: false,
             });
             this.totalEnemies++;
             this.burst(sx + 16, GROUND_Y - 40, "#9fb4c8", 16, 220);
@@ -3252,7 +4377,7 @@ export class Game {
           });
           this.sfx.drum();
           b.state = "recover";
-          b.t = 0.7;
+          b.t = this.bp("summonRecover", 0.7);
           this.emitHud();
         }
         break;
@@ -3315,10 +4440,10 @@ export class Game {
       case "chase": {
         facePlayer();
         if (adx <= 118 && dyB < 100 && b.grounded) {
-          b.comboLeft = b.phase2 ? 3 : 2;
+          b.comboLeft = Math.round(b.phase2 ? this.bp("comboCountPhase2", 3) : this.bp("comboCount", 2));
           b.attackStep = 0;
           b.state = "windup";
-          b.t = b.phase2 ? 0.3 : 0.38;
+          b.t = b.phase2 ? this.bp("comboWindupPhase2", 0.3) : this.bp("comboWindup", 0.38);
           b.vx = 0;
         } else if (b.t <= 0 && b.grounded) {
           b.pattern++;
@@ -3328,18 +4453,18 @@ export class Game {
           if (want === "chain" && adx < 175) want = "leap";
           if (want === "chain") {
             b.state = "chainWindup";
-            b.t = b.phase2 ? 0.46 : 0.58;
+            b.t = b.phase2 ? this.bp("chainWindupPhase2", 0.46) : this.bp("chainWindup", 0.58);
             b.vx = 0;
             this.sfx.chainWhirl();
           } else if (want === "fire") {
             b.state = "fireWindup";
-            b.t = b.phase2 ? 0.68 : 0.85;
+            b.t = b.phase2 ? this.bp("fireWindupPhase2", 0.68) : this.bp("fireWindup", 0.85);
             b.vx = 0;
             this.sfx.fireCharge();
             this.sfx.drum();
             // Telegraph zones appear at once; fire falls as the windup ends.
-            const zones = b.phase2 ? 7 : 5;
-            const spacing = 92;
+            const zones = Math.round(b.phase2 ? this.bp("fireCountPhase2", 7) : this.bp("fireCount", 5));
+            const spacing = this.bp("fireSpacing", 92);
             const center = pcx + p.vx * 0.2;
             this.rainZones = [];
             for (let i = 0; i < zones; i++) {
@@ -3355,11 +4480,11 @@ export class Game {
             });
           } else {
             b.state = "leapWindup";
-            b.t = b.phase2 ? 0.34 : 0.44;
+            b.t = b.phase2 ? this.bp("leapWindupPhase2", 0.34) : this.bp("leapWindup", 0.44);
             b.vx = 0;
           }
         } else if (adx > 130) {
-          b.vx = b.dir * 208 * speedMul;
+          b.vx = b.dir * this.bp("chaseSpeed", 208) * speedMul;
         } else {
           b.vx *= Math.pow(0.001, dt);
         }
@@ -3387,11 +4512,11 @@ export class Game {
           b.attackStep++;
           if (b.comboLeft > 0 && !p.dead) {
             b.state = "windup";
-            b.t = b.phase2 ? 0.26 : 0.34;
+            b.t = b.phase2 ? this.bp("comboWindupNextPhase2", 0.26) : this.bp("comboWindupNext", 0.34);
             b.vx = 0;
           } else {
             b.state = "recover";
-            b.t = b.phase2 ? 0.5 : 0.68;
+            b.t = b.phase2 ? this.bp("comboRecoverPhase2", 0.5) : this.bp("comboRecover", 0.68);
           }
         }
         break;
@@ -3406,7 +4531,7 @@ export class Game {
         if (b.t <= 0) {
           b.state = "chain";
           b.t = 1.8;
-          const speed = 830;
+          const speed = this.bp("chainSpeed", 830);
           this.chain = {
             x: bcx + b.dir * 26, y: b.y + 30,
             vx: Math.cos(b.aimAngle) * speed,
@@ -3426,7 +4551,7 @@ export class Game {
         if (b.t <= 0 && this.chain) this.chain.state = "return";
         if (!this.chain) {
           b.state = "recover";
-          b.t = b.phase2 ? 0.45 : 0.6;
+          b.t = b.phase2 ? this.bp("chainRecoverPhase2", 0.45) : this.bp("chainRecover", 0.6);
         }
         break;
       }
@@ -3435,7 +4560,7 @@ export class Game {
         facePlayer();
         if (b.t <= 0) {
           b.state = "recover";
-          b.t = b.phase2 ? 0.75 : 0.95;
+          b.t = b.phase2 ? this.bp("fireRecoverPhase2", 0.75) : this.bp("fireRecover", 0.95);
         }
         break;
       }
@@ -3454,8 +4579,8 @@ export class Game {
           b.state = "leap";
           b.t = 1.4;
           b.leapThrown = false;
-          b.vx = leapDir * (b.phase2 ? 385 : 340);
-          b.vy = -905;
+          b.vx = leapDir * (b.phase2 ? this.bp("leapSpeedXPhase2", 385) : this.bp("leapSpeedX", 340));
+          b.vy = -this.bp("leapSpeedY", 905);
           b.grounded = false;
           this.sfx.leap();
           this.burst(bcx, b.y + b.h - 4, "#9fb4c8", 12, 170);
@@ -3470,12 +4595,12 @@ export class Game {
         // Scatter kunai in a fan toward the player near the apex.
         if (!b.leapThrown && b.vy > -160) {
           b.leapThrown = true;
-          const count = b.phase2 ? 7 : 5;
+          const count = Math.round(b.phase2 ? this.bp("kunaiCountPhase2", 7) : this.bp("kunaiCount", 5));
           const base = Math.atan2(p.y + p.h * 0.45 - (b.y + 34), dx);
           for (let i = 0; i < count; i++) {
             const off = (i - (count - 1) / 2) * 0.21;
             const ang = base + off;
-            const speed = 565;
+            const speed = this.bp("kunaiSpeed", 565);
             this.projectiles.push({
               kind: "kunai", x: bcx + b.dir * 18, y: b.y + 34,
               vx: Math.cos(ang) * speed, vy: Math.sin(ang) * speed,
@@ -3486,7 +4611,7 @@ export class Game {
         }
         if ((b.grounded && b.t < 1.15) || b.t <= 0) {
           b.state = "recover";
-          b.t = b.phase2 ? 0.48 : 0.64;
+          b.t = b.phase2 ? this.bp("leapRecoverPhase2", 0.48) : this.bp("leapRecover", 0.64);
           b.vx = 0;
           this.burst(bcx, b.y + b.h - 4, "#d8c9a3", 9, 150);
         }
@@ -3721,15 +4846,20 @@ export class Game {
     const pick = (seq: string[]) =>
       seq[Math.min(seq.length - 1, Math.floor(q * seq.length))] ?? seq[0] ?? "heroIdle0";
     switch (p.weapon) {
-      case "katana":
-        // Stages 1-2 are 4-frame slash sequences from the template sheet;
-        // the finisher keeps the previous sheet's overhead slash.
-        if (p.attackStage === 1 || p.attackStage === 3 || p.attackStage === 5)
+      case "katana": {
+        // Frame sequence per move of the form: 振り下ろし / 居合 use
+        // the A slash sequence, 振り上げ / 切り上げ the reverse B
+        // sequence, 切りおろし / 突き the overhead C pose (arcs / stab
+        // blade / dash speed lines are drawn over the top in drawPlayer).
+        const kind = this.combo()[p.attackStage]?.kind;
+        if (kind === "up" || kind === "rising")
           return pick(["heroKatanaB0", "heroKatanaB1", "heroKatanaB2", "heroKatanaB3"]);
-        if (p.attackStage >= 2) return "heroKatanaC";
+        if (kind === "slam" || kind === "thrust") return "heroKatanaC";
         return pick(["heroKatanaA0", "heroKatanaA1", "heroKatanaA2", "heroKatanaA3"]);
+      }
       case "spear":
-        if (p.attackStage >= 1) return pick(["heroSpearS0", "heroSpearS1", "heroSpearS2"]);
+        if (this.combo()[p.attackStage]?.spearKind !== "spearThrust")
+          return pick(["heroSpearS0", "heroSpearS1", "heroSpearS2"]);
         // The redrawn sheet's turn row is an airborne spear thrust.
         if (!p.grounded) return pick(["heroSpearAir0", "heroSpearAir1", "heroSpearAir1"]);
         return pick(["heroSpearT0", "heroSpearT1", "heroSpearT2"]);
@@ -3830,11 +4960,13 @@ export class Game {
       this.dimBackgroundVeil();
       return;
     }
-    // Sun
-    ctx.fillStyle = "#f6d67c";
-    ctx.beginPath(); ctx.arc(828, 82, 34, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = "rgba(246,214,124,0.35)";
-    ctx.beginPath(); ctx.arc(828, 82, 52, 0, Math.PI * 2); ctx.fill();
+    // Sun (not on the 野戦 field: mountains and clouds only)
+    if (this.level.theme !== "field") {
+      ctx.fillStyle = "#f6d67c";
+      ctx.beginPath(); ctx.arc(828, 82, 34, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "rgba(246,214,124,0.35)";
+      ctx.beginPath(); ctx.arc(828, 82, 52, 0, Math.PI * 2); ctx.fill();
+    }
     // Clouds (slow parallax)
     ctx.fillStyle = "rgba(255,255,255,0.85)";
     const t = performance.now() / 1000;
@@ -3849,8 +4981,9 @@ export class Game {
     // Mountain ridges
     this.ridge(0.16, 330, 120, "#7d9bb8");
     this.ridge(0.34, 386, 92, "#5d7f63");
-    // Distant castle layer: pixel-art keep from the terrain sheet.
-    {
+    // Distant castle layer: pixel-art keep from the terrain sheet
+    // (not on the open battlefield — no castle in sight there).
+    if (this.level.theme !== "field") {
       const cx = 640 - (this.camX * 0.45) % 1500;
       this.drawPixelH("bgCastle", cx, GROUND_Y - 6, 150, false, 0.88);
       this.drawPixelH("bgCastle", cx + 1500, GROUND_Y - 6, 150, false, 0.88);
@@ -3934,9 +5067,13 @@ export class Game {
     const canvasMode = this.graphicsMode === "canvas";
     const nowSec = performance.now() / 1000;
 
-    // Goal castle backdrop (not in the bamboo grove / indoors)
+    // Goal castle backdrop (not in the bamboo grove, on the open
+    // battlefield, indoors, or behind a glowing-ground goal — stage 1
+    // 敵陣突破 keeps its 城下 background but the 櫓-like keeps behind
+    // its goal were removed at the owner's request, 2026-12-31)
     if (this.level.theme !== "bamboo" && this.level.theme !== "tenshu" &&
-        this.level.theme !== "karakuri") {
+        this.level.theme !== "karakuri" && this.level.theme !== "field" &&
+        this.level.goalStyle !== "glow") {
       const gx0 = this.level.goalX + 4 * TILE;
       const gy = this.level.goalY;
       if (canvasMode) {
@@ -4022,7 +5159,7 @@ export class Game {
       }
       if (s.slope) {
         // No pixel-art slope tile: slopes use the canvas drawing in
-        // both modes (grass band follows the surface line).
+        // both modes (bare surface strip follows the surface line).
         drawGroundCanvas(ctx, s, this.camX, VIEW_W, nowSec, this.exposedTopSegments(s));
       } else if (s.kind === "roof") {
         // Pixel roof tiles, source-cropped to the slab's thin height so
@@ -4085,55 +5222,35 @@ export class Game {
         ? (Math.random() - 0.5) * 5 * (1 - Math.max(0, d.t) / 0.55) : 0;
       if (canvasMode || !this.pixelReady) {
         drawDynPlatformCanvas(
-          ctx, d.x + shakeX, d.y, d.def.w, d.def.kind,
-          d.state === "ghost" ? "ghost" : d.state, nowSec,
+          ctx, d.x + shakeX, d.y, d.def.w, d.def.kind, nowSec,
         );
       } else if (d.def.kind === "falling") {
         // Pixel plank: normal / shaking / tilted-while-falling phases.
         const frame = d.state === "falling" ? "platFallTilt"
           : d.state === "shaking" ? "platFallShake" : "platFall";
         const ph = d.state === "falling" ? 26 : 20;
-        this.drawPixelRect(frame, d.x + shakeX, d.y - 2, d.def.w, ph,
-          d.state === "ghost" ? 0.32 : 1);
+        this.drawPixelRect(frame, d.x + shakeX, d.y - 2, d.def.w, ph, 1);
       } else {
         // Pixel moving platform with its suspension ropes; the frame is
         // scaled to the platform width and anchored by the plank.
         const r = this.pixel("platMove");
         const ph = r ? d.def.w * (r.h / r.w) : 120;
-        this.drawPixelRect("platMove", d.x + shakeX, d.y + 16 - ph, d.def.w, ph,
-          d.state === "ghost" ? 0.32 : 1);
+        this.drawPixelRect("platMove", d.x + shakeX, d.y + 16 - ph, d.def.w, ph, 1);
       }
     }
 
-    // Spike traps: pop-up stakes (plate + stakes) and falling spikes
-    // (with a floor shadow telegraph while hanging / shaking / falling)
+    // Spike traps: pop-up stakes (plate + long stakes) and falling
+    // spikes (shake telegraph only — no floor shadow; the chain is
+    // drawn in every state, falling included).
     for (const s of this.popSpikes) {
-      if (s.def.x + 48 < viewL || s.def.x > viewR) continue;
-      drawPopSpikeCanvas(ctx, s.def.x, s.def.y, s.def.dir, s.ext01, s.warning);
+      // Cull with the stake reach in mind: a 4-tile spike can poke
+      // into view from well outside its anchor cell.
+      if (s.def.x + 48 + 200 < viewL || s.def.x - 200 > viewR) continue;
+      drawPopSpikeCanvas(ctx, s.def.x, s.def.y, s.def.dir, s.ext01, s.warning,
+        s.def.lengthTiles ?? POP_SPIKE_DEFAULT_LENGTH_TILES);
     }
     for (const d of this.dropSpikes) {
       if (d.x < viewL || d.x > viewR) continue;
-      if (d.state !== "stuck") {
-        // Shadow on the first floor below the spike
-        let floorY = Infinity;
-        for (const sol of this.solids()) {
-          if (d.x < sol.x - 4 || d.x > sol.x + sol.w + 4) continue;
-          const surf = sol.slope
-            ? slopeSurfaceY(sol, Math.max(sol.x, Math.min(sol.x + sol.w, d.x)))
-            : sol.y;
-          if (surf > d.y + 61) floorY = Math.min(floorY, surf);
-        }
-        if (floorY !== Infinity && floorY < VIEW_H + 40) {
-          const closeness = Math.max(0, Math.min(1, 1 - (floorY - (d.y + 61)) / 320));
-          ctx.save();
-          ctx.globalAlpha = 0.14 + closeness * 0.3;
-          ctx.fillStyle = "#1a1208";
-          ctx.beginPath();
-          ctx.ellipse(d.x, floorY - 3, 13 + closeness * 13, 4.5 + closeness * 3, 0, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.restore();
-        }
-      }
       const jx = d.state === "shaking" ? (Math.random() - 0.5) * 4 : 0;
       drawDropSpikeCanvas(ctx, d.x + jx, d.y, d.state, nowSec);
     }
@@ -4188,12 +5305,15 @@ export class Game {
         item.x + item.w / 2, item.y + item.h / 2 + bob, nowSec + item.x * 0.01);
     }
 
-    // Goal marker: the same gate with a blinking golden doorway on every
-    // stage. Karakuri's gate opens only once all enemies fall; elsewhere
-    // it stands open and glowing from the start.
+    // Goal marker: 野戦・竹林 stages mark the goal with glowing ground
+    // (light pool + pillar, no gate); other stages keep the gate with
+    // a blinking golden doorway. Karakuri's gate opens only once all
+    // enemies fall; elsewhere the goal is open from the start.
     const gx = this.level.goalX;
     const gy = this.level.goalY;
-    if (this.level.goalKind === "gate") {
+    if (this.level.goalStyle === "glow") {
+      drawGoalGlowCanvas(ctx, gx, gy, nowSec);
+    } else if (this.level.goalKind === "gate") {
       drawGoalGateCanvas(ctx, gx, gy, this.goalOpenT, nowSec, this.remainingEnemies());
     } else {
       drawGoalGateCanvas(ctx, gx, gy, 1, nowSec, 0);
@@ -4285,16 +5405,14 @@ export class Game {
   }
 
   private drawTiles(s: Solid) {
-    // Pixel terrain tiles per row: grass cap over dirt for ground, stone
-    // blocks for stone (grass-capped only outdoors). Alternate mirror
-    // flips in drawPixelTiles break up the repeat period.
+    // Pixel terrain tiles per row: bare dirt / stone blocks only --
+    // grass-bearing blocks were retired, so the grass tile is never
+    // used. Alternate mirror flips in drawPixelTiles break up the
+    // repeat period.
     const rows = Math.ceil(s.h / TILE);
-    const outdoor = this.level.theme === "town" || this.level.theme === "bamboo";
     for (let j = 0; j < rows; j++) {
       const y = s.y + j * TILE;
-      const name = s.kind === "stone"
-        ? (j === 0 && s.cap !== false && outdoor ? "tileGrass" : "tileStone")
-        : (j === 0 && s.cap !== false ? "tileGrass" : "tileDirt");
+      const name = s.kind === "stone" ? "tileStone" : "tileDirt";
       this.drawPixelTiles(name, s.x, y, s.w, Math.min(TILE, s.y + s.h - y));
     }
   }
@@ -4303,45 +5421,84 @@ export class Game {
     const ctx = this.ctx;
     for (const pr of this.projectiles) {
       if (pr.x < viewL || pr.x > viewR) continue;
+      const stuck = pr.kind === "arrow" && pr.stuckT > 0;
+      if (stuck && pr.entryX !== undefined && pr.entryY !== undefined) {
+        // Entry crack + disturbed surface where the head went in,
+        // drawn along the surface tangent (ground / slope / wall /
+        // crate face) under the shaft.
+        ctx.save();
+        ctx.globalAlpha = Math.min(1, pr.stuckT / STUCK_ARROW_FADE_SEC);
+        ctx.translate(pr.entryX, pr.entryY);
+        ctx.rotate(pr.entryTangent ?? 0);
+        ctx.fillStyle = pr.entryColor ?? "rgba(74,56,38,0.6)";
+        ctx.beginPath();
+        ctx.ellipse(0, 0, 10, 3.2, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = pr.entryColor ?? "rgba(74,56,38,0.6)";
+        ctx.lineWidth = 2;
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.moveTo(-13, 1);
+        ctx.lineTo(-5, -1);
+        ctx.lineTo(3, 1.5);
+        ctx.lineTo(13, -0.5);
+        ctx.moveTo(-5, -1);
+        ctx.lineTo(-9, -5);
+        ctx.moveTo(3, 1.5);
+        ctx.lineTo(7, 5.5);
+        ctx.moveTo(-1, 0.5);
+        ctx.lineTo(-3, 5);
+        ctx.stroke();
+        ctx.restore();
+      }
       ctx.save();
       ctx.translate(pr.x, pr.y);
-      if (pr.kind === "arrow") {
-        const ang = Math.atan2(pr.vy, pr.vx);
-        ctx.rotate(ang);
-        if (pr.stuckT > 0) ctx.globalAlpha = Math.min(1, pr.stuckT / 0.6);
-        // shaft
-        ctx.strokeStyle = "#8a5f30";
+      if (pr.reflected && !stuck) {
+        // Golden halo + speed streak so a batted-back projectile
+        // reads as yours at a glance.
+        const glow = ctx.createRadialGradient(0, 0, 2, 0, 0, 32);
+        glow.addColorStop(0, "rgba(255,215,94,0.75)");
+        glow.addColorStop(1, "rgba(255,215,94,0)");
+        ctx.fillStyle = glow;
+        ctx.fillRect(-32, -32, 64, 64);
+        ctx.strokeStyle = "rgba(255,233,168,0.85)";
         ctx.lineWidth = 3;
         ctx.lineCap = "round";
-        ctx.beginPath(); ctx.moveTo(-20, 0); ctx.lineTo(12, 0); ctx.stroke();
-        // steel head
-        ctx.fillStyle = "#dfe7ee";
         ctx.beginPath();
-        ctx.moveTo(20, 0); ctx.lineTo(10, -3.6); ctx.lineTo(10, 3.6);
-        ctx.closePath(); ctx.fill();
-        ctx.strokeStyle = "#26303f"; ctx.lineWidth = 1.2; ctx.stroke();
-        // fletching
-        ctx.fillStyle = "#e88bb0";
-        ctx.beginPath();
-        ctx.moveTo(-20, 0); ctx.lineTo(-27, -6); ctx.lineTo(-15, -2.4);
-        ctx.closePath(); ctx.fill();
-        ctx.beginPath();
-        ctx.moveTo(-20, 0); ctx.lineTo(-27, 6); ctx.lineTo(-15, 2.4);
-        ctx.closePath(); ctx.fill();
+        ctx.moveTo(-Math.sign(pr.vx) * 52, 0);
+        ctx.lineTo(-Math.sign(pr.vx) * 18, 0);
+        ctx.stroke();
+      }
+      if (pr.kind === "arrow") {
+        // One shared design (drawArrowCanvas) for flying, batted-back,
+        // arrow-rain and stuck arrows — same as the bowman's nocked
+        // arrow. Stuck: frozen flight angle plus a decaying quiver
+        // wobble, head buried, fading out at the end of its stay.
+        let ang = Math.atan2(pr.vy, pr.vx);
+        if (stuck) {
+          ang = pr.stuckAngle ?? ang;
+          const age = pr.stuckAge ?? 0;
+          if (age < 0.55) {
+            ang += Math.sin(age * 38) * 0.055 * Math.exp(-age * 7);
+          }
+          ctx.globalAlpha = Math.min(1, pr.stuckT / STUCK_ARROW_FADE_SEC);
+        }
+        ctx.rotate(ang);
+        drawArrowCanvas(ctx, { buried: stuck });
       } else if (pr.kind === "bullet") {
         const ang = Math.atan2(pr.vy, pr.vx);
         ctx.rotate(ang);
-        const grad = ctx.createLinearGradient(-34, 0, 4, 0);
+        const grad = ctx.createLinearGradient(-44, 0, 5, 0);
         grad.addColorStop(0, "rgba(255,215,94,0)");
         grad.addColorStop(1, "rgba(255,215,94,0.85)");
         ctx.strokeStyle = grad;
-        ctx.lineWidth = 3.4;
+        ctx.lineWidth = 5;
         ctx.lineCap = "round";
-        ctx.beginPath(); ctx.moveTo(-34, 0); ctx.lineTo(0, 0); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(-44, 0); ctx.lineTo(0, 0); ctx.stroke();
         ctx.fillStyle = "#3c3f45";
-        ctx.beginPath(); ctx.arc(0, 0, 3.6, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.arc(0, 0, PROJECTILE_SIZE.bulletRadius, 0, Math.PI * 2); ctx.fill();
         ctx.fillStyle = "rgba(255,255,255,0.75)";
-        ctx.beginPath(); ctx.arc(-1, -1.2, 1.3, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.arc(-1.5, -1.8, 1.9, 0, Math.PI * 2); ctx.fill();
       } else if (pr.kind === "kunai") {
         const ang = Math.atan2(pr.vy, pr.vx);
         ctx.rotate(ang);
@@ -4383,23 +5540,10 @@ export class Game {
           ctx.fill();
         }
       } else {
-        // shuriken: spinning 4-point star
+        // Shuriken: spinning 4-point star, same outlined design as the
+        // one in the ninja's hand (drawShurikenCanvas).
         ctx.rotate(pr.rot);
-        ctx.fillStyle = "#cfd8e2";
-        ctx.strokeStyle = "#26303f";
-        ctx.lineWidth = 1.4;
-        ctx.beginPath();
-        for (let i = 0; i < 4; i++) {
-          const a = (i / 4) * Math.PI * 2;
-          const a2 = a + Math.PI / 4;
-          const tipX = Math.cos(a) * 13, tipY = Math.sin(a) * 13;
-          const midX = Math.cos(a2) * 4.6, midY = Math.sin(a2) * 4.6;
-          if (i === 0) ctx.moveTo(tipX, tipY); else ctx.lineTo(tipX, tipY);
-          ctx.lineTo(midX, midY);
-        }
-        ctx.closePath(); ctx.fill(); ctx.stroke();
-        ctx.fillStyle = "#26303f";
-        ctx.beginPath(); ctx.arc(0, 0, 2.4, 0, Math.PI * 2); ctx.fill();
+        drawShurikenCanvas(ctx, PROJECTILE_SIZE.shurikenRadius);
       }
       ctx.restore();
     }
@@ -4427,8 +5571,8 @@ export class Game {
       ctx.stroke();
       ctx.setLineDash([]);
       ctx.restore();
-    } else if (e.kind === "bow") {
-      // Faint dotted preview of the arrow arc (same ballistic solve).
+    } else if (ENEMY_TYPES[e.kind].behavior === "bow") {
+      // Faint dotted preview (base and elite bowmen alike) of the arrow arc (same ballistic solve).
       const p = this.p;
       const sx = cx + e.dir * 26;
       const sy = e.y + 26;
@@ -4474,6 +5618,7 @@ export class Game {
         animT: e.animT, vx: e.vx, vy: e.vy, flash: e.flash > 0,
         windup: e.state === "windup", time: performance.now() / 1000,
         kind: e.kind as Exclude<EnemyKind, "kite">,
+        sweep: e.comboSecond && spec.behavior === "spear",
         aim: e.dir > 0 ? e.aimAngle : Math.PI - e.aimAngle,
         reload: e.kind === "gun" && e.state === "recover"
           ? 1 - Math.max(0, e.t) / spec.recover : -1,
@@ -4520,6 +5665,7 @@ export class Game {
     const recoverEarly = e.state === "recover" &&
       e.t > ENEMY_TYPES[e.kind].recover - 0.3;
     switch (e.kind) {
+      case "spearElite": // sprite mode: base kind's frames
       case "spear":
         if (e.state === "dead" || e.state === "stun") return "spearStun";
         if (e.state === "strike")
@@ -4527,6 +5673,7 @@ export class Game {
         if (recoverEarly) return "spearRecover";
         if (e.state === "windup") return "spearWindup";
         return moving ? walk8("spearWalk") : "spearWalk0";
+      case "bowElite":
       case "bow":
         if (e.state === "dead" || e.state === "stun") return "bowStun";
         if (e.state === "strike") return "bowLoose";
@@ -4641,6 +5788,9 @@ export class Game {
         cx, bottom: bottom + 2, dir: p.dir, anim: p.anim, animT: p.animT,
         vx: p.vx, vy: p.vy, attackStage: p.attackStage, attackT: p.attackT,
         attackDur: p.attackStage >= 0 ? (this.combo()[p.attackStage]?.dur ?? 0.3) : 0.3,
+        attackKind: p.attackStage >= 0
+          ? (this.combo()[p.attackStage]?.kind ??
+             this.combo()[p.attackStage]?.spearKind ?? "down") : "down",
         weapon: p.weapon, powerLevel: this.powerLevel,
         hurt: p.hurtT > 0.12, dead: p.dead, deadT: p.deadT,
         alpha, time: performance.now() / 1000,
@@ -4658,6 +5808,100 @@ export class Game {
       // Slight forward punch-in at the strike moment.
       const punch = 1 + Math.sin(Math.min(1, q * 1.6) * Math.PI) * 0.05;
       this.drawPixel(frame, cx + p.dir * 4, bottom + 2, PIXEL_SCALE.hero * punch, p.dir < 0, alpha);
+      if (p.weapon === "katana" &&
+          (this.combo()[p.attackStage]?.kind === "thrust" ||
+            this.combo()[p.attackStage]?.kind === "iai") && q > 0.12 && q < 0.85) {
+        // 素材版 has no thrust / 居合 frame: draw the straight blade +
+        // speed lines over the pose (the dash particles sell 居合).
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.translate(cx, bottom - 46);
+        ctx.scale(p.dir, 1);
+        ctx.lineCap = "round";
+        ctx.strokeStyle = "rgba(160,220,255,0.85)";
+        ctx.lineWidth = 3;
+        for (const off of [-11, 0, 11]) {
+          ctx.beginPath();
+          ctx.moveTo(18, off);
+          ctx.lineTo(88, off * 0.55);
+          ctx.stroke();
+        }
+        ctx.strokeStyle = "#e8eef4";
+        ctx.lineWidth = 4.6;
+        ctx.beginPath(); ctx.moveTo(20, 0); ctx.lineTo(104, -2); ctx.stroke();
+        ctx.strokeStyle = "rgba(120,150,180,0.9)";
+        ctx.lineWidth = 1.6;
+        ctx.beginPath(); ctx.moveTo(20, 2.4); ctx.lineTo(100, 0.4); ctx.stroke();
+        ctx.restore();
+      }
+      // Sweep / leap / dive arcs over the pixel pose, sized to the
+      // real hit bands (spear sweep tops out 104px above the head).
+      const moveKind = this.combo()[p.attackStage]?.kind;
+      const spearKind = this.combo()[p.attackStage]?.spearKind;
+      const arcSpec = p.weapon === "spear" && spearKind === "spearSweep"
+        ? { a0: -2.0, a1: 0.75, r: 104 + this.powerLevel * 22, color: "170,225,190" }
+        : p.weapon === "katana" && moveKind === "rising"
+          ? { a0: 0.95, a1: -2.85, r: 92, color: "160,220,255" }
+          : p.weapon === "katana" && moveKind === "slam" && p.attackDive
+            ? { a0: -2.95, a1: 0.95, r: 96, color: "160,220,255" }
+            : null;
+      if (arcSpec && q > 0.06 && q < 0.94) {
+        const ease = 1 - Math.pow(1 - q, 2.2);
+        const ang = arcSpec.a0 + (arcSpec.a1 - arcSpec.a0) * ease;
+        const dirSign = Math.sign(arcSpec.a1 - arcSpec.a0);
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.translate(cx, bottom - 60);
+        ctx.scale(p.dir, 1);
+        ctx.lineCap = "round";
+        for (let i = 0; i < 3; i++) {
+          ctx.beginPath();
+          ctx.arc(0, 0, arcSpec.r + i * 12,
+            ang - dirSign * 1.3 * (1 - i * 0.2), ang, dirSign < 0);
+          ctx.strokeStyle = i === 0
+            ? `rgba(255,255,255,${0.9 * (1 - q * 0.5)})`
+            : `rgba(${arcSpec.color},${(0.5 - i * 0.15) * (1 - q * 0.5)})`;
+          ctx.lineWidth = 8 - i * 2.4;
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+      if (p.weapon === "spear" && spearKind === "spearRush" &&
+          p.attackT <= SPEAR_RUSH.dashDur) {
+        // 突進 spin over the pixel pose: three turns at the 124px
+        // hit radius, same as the Canvas drawing.
+        const ang = -1.2 + (p.attackT / SPEAR_RUSH.dashDur) *
+          SPEAR_RUSH.spins * Math.PI * 2;
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.translate(cx, bottom - 57);
+        ctx.scale(p.dir, 1);
+        ctx.lineCap = "round";
+        for (let i = 0; i < 3; i++) {
+          ctx.beginPath();
+          ctx.arc(0, 0, SPEAR_RUSH.range - i * 15,
+            ang - 2.4 * (1 - i * 0.22), ang, false);
+          ctx.strokeStyle = i === 0
+            ? "rgba(255,255,255,0.9)"
+            : `rgba(170,225,190,${0.55 - i * 0.16})`;
+          ctx.lineWidth = 8 - i * 2.4;
+          ctx.stroke();
+        }
+        const ux = Math.cos(ang), uy = Math.sin(ang);
+        ctx.strokeStyle = "#8a5f30";
+        ctx.lineWidth = 4.8;
+        ctx.beginPath();
+        ctx.moveTo(-ux * 68, -uy * 68);
+        ctx.lineTo(ux * 98, uy * 98);
+        ctx.stroke();
+        ctx.fillStyle = "#e8eef4";
+        ctx.beginPath();
+        ctx.moveTo(ux * SPEAR_RUSH.range, uy * SPEAR_RUSH.range);
+        ctx.lineTo(ux * 98 - uy * 4.6, uy * 98 + ux * 4.6);
+        ctx.lineTo(ux * 98 + uy * 4.6, uy * 98 - ux * 4.6);
+        ctx.closePath(); ctx.fill();
+        ctx.restore();
+      }
       if (p.weapon === "gun" && q >= 0.34 && q < 0.62) {
         // Muzzle of the new gun frames: ~52px ahead of the anchor, ~42px
         // above the feet.
@@ -4696,7 +5940,12 @@ export class Game {
     if (p.weapon === "spear") {
       let ang = -0.5;
       let ext = 0;
-      if (attacking && p.attackStage === 0) { ang = -0.04; ext = Math.sin(q * Math.PI) * 46; }
+      const spearKind = attacking
+        ? this.combo()[p.attackStage]?.spearKind : undefined;
+      if (attacking && spearKind === "spearThrust") { ang = -0.04; ext = Math.sin(q * Math.PI) * 46; }
+      else if (attacking && spearKind === "spearRush")
+        ang = -1.2 + Math.min(1, p.attackT / SPEAR_RUSH.dashDur) *
+          SPEAR_RUSH.spins * Math.PI * 2;
       else if (attacking) ang = -2.0 + 2.75 * (1 - Math.pow(1 - q, 2.2));
       const butt: [number, number] = [-38 + ext * 0.4, 14];
       const tipBase: [number, number] = [
@@ -4741,15 +5990,17 @@ export class Game {
         const ang = attacking ? -2.5 + 2.6 * (1 - Math.pow(1 - q, 2.2)) : 0.5;
         const bx = Math.cos(ang) * 26 + 6;
         const by = Math.sin(ang) * 26;
+        // Held bomb grows with the power level (r 10.5 -> 14.9 at Lv3).
+        const s = bombVisualScaleFor(this.powerLevel);
         ctx.fillStyle = "#2c2f34";
-        ctx.beginPath(); ctx.arc(bx, by, 10.5, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.arc(bx, by, 10.5 * s, 0, Math.PI * 2); ctx.fill();
         ctx.strokeStyle = OUTLINE_DARK; ctx.lineWidth = 1.8; ctx.stroke();
         ctx.fillStyle = "rgba(255,255,255,0.35)";
-        ctx.beginPath(); ctx.ellipse(bx - 3.4, by - 3.8, 3, 2.2, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.ellipse(bx - 3.4 * s, by - 3.8 * s, 3 * s, 2.2 * s, 0, 0, Math.PI * 2); ctx.fill();
         ctx.strokeStyle = "#c9b083"; ctx.lineWidth = 2.2;
         ctx.beginPath();
-        ctx.moveTo(bx, by - 10);
-        ctx.quadraticCurveTo(bx + 5, by - 16, bx + 9, by - 14);
+        ctx.moveTo(bx, by - 10 * s);
+        ctx.quadraticCurveTo(bx + 5 * s, by - 16 * s, bx + 9 * s, by - 14 * s);
         ctx.stroke();
       }
     }
@@ -4765,33 +6016,66 @@ export class Game {
       if (pr.kind === "bullet") {
         const ang = Math.atan2(pr.vy, pr.vx);
         ctx.rotate(ang);
-        const grad = ctx.createLinearGradient(-40, 0, 4, 0);
+        const grad = ctx.createLinearGradient(-48, 0, 5, 0);
         grad.addColorStop(0, "rgba(255,215,94,0)");
         grad.addColorStop(1, "rgba(255,215,94,0.9)");
         ctx.strokeStyle = grad;
-        ctx.lineWidth = 3.6;
+        ctx.lineWidth = 5;
         ctx.lineCap = "round";
-        ctx.beginPath(); ctx.moveTo(-40, 0); ctx.lineTo(0, 0); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(-48, 0); ctx.lineTo(0, 0); ctx.stroke();
         ctx.fillStyle = "#3c3f45";
-        ctx.beginPath(); ctx.arc(0, 0, 3.8, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.arc(0, 0, PROJECTILE_SIZE.bulletRadius, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = "rgba(255,255,255,0.75)";
+        ctx.beginPath(); ctx.arc(-1.5, -1.8, 1.9, 0, Math.PI * 2); ctx.fill();
+      } else if (pr.kind === "wave") {
+        // Sword wave: a bright crescent standing on the floor, leaning
+        // into its travel, fading as it nears the end of its range.
+        const fade = 1 - (pr.travelled ?? 0) / SWORD_WAVE.range;
+        ctx.scale(pr.dir, 1);
+        ctx.lineCap = "round";
+        for (let i = 0; i < 3; i++) {
+          ctx.beginPath();
+          ctx.arc(-6 - i * 9, 2, 30 - i * 5, -1.25, 1.05, false);
+          ctx.strokeStyle = i === 0
+            ? `rgba(255,255,255,${0.95 * fade})`
+            : `rgba(140,210,255,${(0.65 - i * 0.2) * fade})`;
+          ctx.lineWidth = 7 - i * 1.8;
+          ctx.stroke();
+        }
+        ctx.fillStyle = `rgba(220,245,255,${0.5 * fade})`;
+        ctx.beginPath();
+        ctx.ellipse(2, 20, 20, 5, 0, 0, Math.PI * 2);
+        ctx.fill();
       } else {
-        // Lit bomb with a sputtering fuse + spark trail
-        ctx.fillStyle = "#2c2f34";
-        ctx.beginPath(); ctx.arc(0, 0, 11, 0, Math.PI * 2); ctx.fill();
+        // Lit bomb with a sputtering fuse + spark trail. Drawn radius
+        // grows with the power level it was thrown at (11 -> 15.6px).
+        // A lingering core (second blast pending) glows through cracks.
+        const s = pr.visualScale ?? 1;
+        ctx.fillStyle = pr.lingering ? "#4a2c20" : "#2c2f34";
+        ctx.beginPath(); ctx.arc(0, 0, 11 * s, 0, Math.PI * 2); ctx.fill();
         ctx.strokeStyle = OUTLINE_DARK; ctx.lineWidth = 2; ctx.stroke();
+        if (pr.lingering) {
+          const pulse = 0.6 + Math.sin(performance.now() / 45) * 0.4;
+          ctx.strokeStyle = `rgba(255,${Math.round(140 + pulse * 80)},50,0.95)`;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(-7 * s, -5 * s); ctx.lineTo(-2 * s, 0); ctx.lineTo(-6 * s, 6 * s);
+          ctx.moveTo(1 * s, -8 * s); ctx.lineTo(3 * s, -1 * s); ctx.lineTo(8 * s, 3 * s);
+          ctx.stroke();
+        }
         ctx.fillStyle = "rgba(255,255,255,0.35)";
-        ctx.beginPath(); ctx.ellipse(-3.6, -4, 3.2, 2.3, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.ellipse(-3.6 * s, -4 * s, 3.2 * s, 2.3 * s, 0, 0, Math.PI * 2); ctx.fill();
         ctx.strokeStyle = "#c9b083"; ctx.lineWidth = 2.4;
         ctx.beginPath();
-        ctx.moveTo(0, -11);
-        ctx.quadraticCurveTo(5, -17, 10, -15);
+        ctx.moveTo(0, -11 * s);
+        ctx.quadraticCurveTo(5 * s, -17 * s, 10 * s, -15 * s);
         ctx.stroke();
         const spark = 0.6 + Math.sin(performance.now() / 28) * 0.4;
         ctx.fillStyle = `rgba(255,${Math.round(150 + spark * 70)},60,0.98)`;
-        ctx.beginPath(); ctx.arc(11, -15, 3.6, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.arc(11 * s, -15 * s, 3.6, 0, Math.PI * 2); ctx.fill();
         if (Math.random() < 0.7) {
           this.particles.push({
-            x: pr.x + 10, y: pr.y - 15,
+            x: pr.x + 10 * s, y: pr.y - 15 * s,
             vx: (Math.random() - 0.5) * 60, vy: -30 - Math.random() * 50,
             life: 0, maxLife: 0.32, color: "#f5a623", size: 2.6, grav: 120,
           });
