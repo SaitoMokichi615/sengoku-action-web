@@ -459,6 +459,11 @@ export function drawGroundCanvas(
   // these get the lighter surface strip, so stacked tiles read as one
   // continuous body. Undefined = whole top.
   capSegments?: [number, number][],
+  // Karakuri mansion: slopes (dirt and stone alike) take the wooden
+  // plank-floor palette of the surrounding terrain instead of the
+  // pale stone / dirt colours, which floated against the dark wood
+  // floors. Drawing only -- collision is unchanged.
+  woodFloor = false,
 ) {
   const x0 = Math.max(s.x, camX - 40);
   const x1 = Math.min(s.x + s.w, camX + viewW + 40);
@@ -488,7 +493,30 @@ export function drawGroundCanvas(
     .map(([a, b]) => [Math.max(a, x0), Math.min(b, x1)] as [number, number])
     .filter(([a, b]) => b > a);
 
-  if (s.kind === "stone") {
+  if (woodFloor) {
+    // Same palette as drawWoodFloorCanvas (top boards #a97a42 over a
+    // #8a653c -> #4c3822 body), keyed on world coordinates like the
+    // dirt / stone bodies so a slope meeting a wood floor tile shows
+    // no colour step.
+    const g = ctx.createLinearGradient(0, 0, 0, 720);
+    g.addColorStop(0, "#966f42");
+    g.addColorStop(0.62, "#75552f");
+    g.addColorStop(1, "#4c3822");
+    ctx.fillStyle = g;
+    ctx.fillRect(s.x, s.y, s.w, s.h);
+    // Body plank seams on a world-Y lattice + support beams, as on
+    // the flat wood floor.
+    ctx.strokeStyle = "rgba(40,26,14,0.45)";
+    ctx.lineWidth = 1.8;
+    for (let py = Math.ceil(s.y / 30) * 30; py < s.y + s.h; py += 30) {
+      ctx.beginPath(); ctx.moveTo(x0, py); ctx.lineTo(x1, py); ctx.stroke();
+    }
+    const beamW = 192;
+    for (let bx = Math.floor(x0 / beamW) * beamW; bx < x1; bx += beamW) {
+      ctx.fillStyle = "rgba(56,40,24,0.55)";
+      ctx.fillRect(bx, s.y, 12, s.h);
+    }
+  } else if (s.kind === "stone") {
     const g = ctx.createLinearGradient(0, 0, 0, 720);
     g.addColorStop(0, "#a7adb6");
     g.addColorStop(0.62, "#8f959f");
@@ -589,11 +617,14 @@ export function drawGroundCanvas(
   // grass): only where nothing rests on top, so a tile buried under
   // its neighbour shows no line at the joint at all.
   const stone = s.kind === "stone";
+  const surfFill = woodFloor ? "#a97a42" : stone ? "#aeb4bc" : "#9a7448";
+  const surfLine = woodFloor ? "rgba(255,240,210,0.55)"
+    : stone ? "#d3d8de" : "#c39a63";
   if (s.slope) {
     const surfY = (x: number) =>
       s.y + s.slope!.left + (s.slope!.right - s.slope!.left) * ((x - s.x) / s.w);
     for (const [segX0, segX1] of segments) {
-      ctx.fillStyle = stone ? "#aeb4bc" : "#9a7448";
+      ctx.fillStyle = surfFill;
       ctx.beginPath();
       ctx.moveTo(segX0, surfY(segX0));
       ctx.lineTo(segX1, surfY(segX1));
@@ -601,12 +632,23 @@ export function drawGroundCanvas(
       ctx.lineTo(segX0, surfY(segX0) + 11);
       ctx.closePath();
       ctx.fill();
-      for (let x = Math.floor(segX0 / 16) * 16; x <= segX1; x += 16) {
-        const r = 7 + hash(x / 16, 3) * 4;
-        ellipse(ctx, x + 8, surfY(x + 8) + 10, r, 5);
-        ctx.fill();
+      if (woodFloor) {
+        // Board edge under the surface strip, like the flat floor's
+        // seam under its top boards (no scalloped dirt edge).
+        ctx.strokeStyle = "rgba(40,26,14,0.8)";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(segX0, surfY(segX0) + 11);
+        ctx.lineTo(segX1, surfY(segX1) + 11);
+        ctx.stroke();
+      } else {
+        for (let x = Math.floor(segX0 / 16) * 16; x <= segX1; x += 16) {
+          const r = 7 + hash(x / 16, 3) * 4;
+          ellipse(ctx, x + 8, surfY(x + 8) + 10, r, 5);
+          ctx.fill();
+        }
       }
-      ctx.strokeStyle = stone ? "#d3d8de" : "#c39a63";
+      ctx.strokeStyle = surfLine;
       ctx.lineWidth = 3;
       ctx.beginPath();
       ctx.moveTo(segX0, surfY(segX0) + 1);
@@ -615,14 +657,16 @@ export function drawGroundCanvas(
     }
   } else {
     for (const [segX0, segX1] of segments) {
-      ctx.fillStyle = stone ? "#aeb4bc" : "#9a7448";
+      ctx.fillStyle = surfFill;
       ctx.fillRect(segX0, s.y, segX1 - segX0, 10);
-      for (let x = Math.floor(segX0 / 16) * 16; x <= segX1; x += 16) {
-        const r = 7 + hash(x / 16, 3) * 4;
-        ellipse(ctx, x + 8, s.y + 9, r, 5);
-        ctx.fill();
+      if (!woodFloor) {
+        for (let x = Math.floor(segX0 / 16) * 16; x <= segX1; x += 16) {
+          const r = 7 + hash(x / 16, 3) * 4;
+          ellipse(ctx, x + 8, s.y + 9, r, 5);
+          ctx.fill();
+        }
       }
-      ctx.fillStyle = stone ? "#d3d8de" : "#c39a63";
+      ctx.fillStyle = surfLine;
       ctx.fillRect(segX0, s.y, segX1 - segX0, 3);
     }
   }

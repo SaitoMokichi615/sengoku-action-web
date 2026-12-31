@@ -1,8 +1,13 @@
-// Shipped layouts for preset stages 1 and 2, reflected from the
-// owner's admin-editor drafts on 2026-12-31 (stage 1 renamed
-// 敵陣突破， 種別 野戦 but with the previous 城下 background restored
-// at the owner's request, keeping only the 陣幕 curtain as background
-// decor; stage 2 竹林の小径).
+// Shipped layouts for preset stages 1, 2 and 3, reflected from the
+// owner's admin-editor drafts (stage 2 on 2026-12-31; stages 1 and 3
+// re-reflected from the then-current drafts for the GitHub export on
+// 2026-12-31, while the Space keeps playing those same drafts through
+// its auto-reflection, so both editions play the identical layout).
+// Stage 1 is 敵陣突破 / 野戦 ("field" theme: mountains and clouds
+// only, 陣幕 / のぼり旗 decor in the layout, goal at tile 104);
+// stage 2 is 竹林の小径; stage 3 is からくり屋敷 (the boss 半蔵, the
+// all-enemies-defeated gate and the dimmed background stay with the
+// preset identity in stages.ts, exactly as a saved draft plays).
 //
 // Each layer is a row-string map of the editor grid: one character
 // per cell, "." for empty, `top` = first grid row, and a legend
@@ -11,9 +16,8 @@
 // uses, so the shipped stage is exactly the layout that was edited
 // and test-played. presetToCustomData converts the shipped stage
 // back to this identical grid, so the next admin-editor session
-// starts from the reflected layout (the consumed drafts were
-// deleted by migration 0009).
-import type { CellKind, LayerCells, LayerId } from "./stages";
+// starts from the reflected layout.
+import type { CellKind, LayerCells, LayerId, SpikeSetting } from "./stages";
 
 interface LayerRows {
   /** First grid row covered by `rows` (0-11). */
@@ -22,9 +26,12 @@ interface LayerRows {
   rows: string[];
 }
 
-function decode(layers: Record<LayerId, LayerRows>): LayerCells {
+function decode(
+  layers: Record<LayerId, LayerRows>,
+  spikeSettings: Record<string, SpikeSetting> = {},
+): LayerCells {
   const out: LayerCells = {
-    background: {}, terrain: {}, enemy: {}, item: {}, spikeSettings: {},
+    background: {}, terrain: {}, enemy: {}, item: {}, spikeSettings,
   };
   for (const layer of ["background", "terrain", "enemy", "item"] as LayerId[]) {
     const { top, legend, rows } = layers[layer];
@@ -43,16 +50,16 @@ function decode(layers: Record<LayerId, LayerRows>): LayerCells {
 
 export const STAGE1_WIDTH_TILES = 106;
 export const STAGE1_LAYOUT: LayerCells = decode({
-  background: { top: 5, legend: { "o": "bonfire", "f": "fence", "n": "nobori", "p": "pine", "s": "sakura", "m": "jinmaku" }, rows: [
+  background: { top: 5, legend: { "o": "bonfire", "f": "fence", "m": "jinmaku", "n": "nobori", "p": "pine", "s": "sakura" }, rows: [
       "....................................p.....................................................................",
       ".................................n........................................................................",
-      "........................................................................s.....................n...........",
-      "...fff.s.....m...s.....nfffffn......m.......n.fsfn....ffff.o...p..........n.......fff.n.............m.....",
+      "........................................................................s.....................n...n..n....",
+      "...fff.s....m...ms.....nfffffn..............n.fsfn....fff..o...p..........n.......fff.n.........offffff.m.",
     ] },
   terrain: { top: 6, legend: { "B": "barrel", "=": "bridge", "C": "crate", "F": "falling", "#": "groundBare", "-": "platform", "6": "slopeGround45L", "1": "slopeGround45R", "\\": "slopeGroundGentleL", "/": "slopeGroundGentleR", "7": "slopeGroundSteepL", "2": "slopeGroundSteepR", "9": "slopeStone45L", "4": "slopeStone45R", "^": "spikes", "S": "stoneBare", "~": "water" }, rows: [
       "................................./.##6....--.........=====....................SS..........................",
-      "..........C.....................1#####7...--.......C........................C.SS..........................",
-      ".........CCC..B...........B.../.######....--......CC.B...B.............1#\\..C4SS9B...B....FF.2#6..........",
+      "..........C.....................1#####7...--.......C........................C.SS...................CC.....",
+      ".........CCC..B...........B.../.######....--......CC.B...B.............1#\\..C4SS9B...B....FF.2#6..BCCB....",
       "###################====################^^^######################\\....1##################6.....############",
       "###################~~~~###########################################~~~####################7...#############",
       "###################~~~~###########################################~~~####################....#############",
@@ -61,7 +68,7 @@ export const STAGE1_LAYOUT: LayerCells = decode({
       "...................................w......u............w......................j...........................",
       "..........................................................................................................",
       "........................................................................w.....................u...........",
-      "..P.............a........e..................a...a.......e...a...a..................A.............G........",
+      "..P.............a........e..................a...a.......e...a...a..................A....................G.",
     ] },
   item: { top: 8, legend: { "d": "dango", "m": "koban" }, rows: [
       "..............................................d........m..................................................",
@@ -100,3 +107,43 @@ export const STAGE2_LAYOUT: LayerCells = decode({
       "..........................i.................mm....................................................................",
     ] },
 });
+
+export const STAGE3_WIDTH_TILES = 118;
+export const STAGE3_LAYOUT: LayerCells = decode({
+  background: { top: 4, legend: { "a": "andon", "c": "chest", "u": "fusuma", "g": "gear", "k": "kakejiku", "h": "shokudai", "y": "yoroi" }, rows: [
+      "........................................................c.............................................................",
+      "..................................................................................................g...................",
+      "....g............................g..........g.....................g....................g....................g.........",
+      "............................................................k........................................k................",
+      "..a............................a....h............a...................a...........y........a..a................a....u..",
+    ] },
+  terrain: { top: 0, legend: { "B": "barrel", "C": "crate", "D": "dropSpike", "F": "falling", "V": "movingV", "-": "platform", "9": "slopeStone45L", "4": "slopeStone45R", "0": "slopeStoneSteepL", "5": "slopeStoneSteepR", "N": "spikeDown", "L": "spikeLeft", "^": "spikes", "U": "spikeUp", "S": "stoneBare", "T": "trapCrate" }, rows: [
+      "......D............N.............................SSS..................................................................",
+      ".........................D........................SS..................................................................",
+      "..................................................SS...S..............................................................",
+      "...................................D..............SS...N............D.................................................",
+      "......................T......T....................SS..................................................................",
+      "......T..........5S...F....V.F...................SSS.-----............................................................",
+      "......S9..-----...S.....................V..........S..TT.............................----.......---.....---...........",
+      ".....LSS0.......4SS......F........5........V......TT.TS............................C..................................",
+      ".....LSS.......4SSS^..............................S.SCS...CU..BT......T........-..CC.....BL...........................",
+      "FSSSSSSSS......SSSSS^.........U^^^SSSS..........SSSSSSSSSSSSSSSSSSSSSSSS.FF.FF..SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS",
+      ".SSSSSSSS......SSSSSS.........SSSSSSSS..........SSSSSSSSSSSSSSSSSSSSSSSSS^^^^^SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS",
+      ".SSSSSSSS......SSSSSS.........SSSSSSSS..........SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS",
+    ] },
+  enemy: { top: 2, legend: { "a": "ashigaru", "w": "bow", "W": "bowElite", "G": "goal", "u": "gun", "A": "katanaElite", "t": "kite", "j": "ninja", "e": "spear", "P": "start" }, rows: [
+      "..............t.......................................................................................................",
+      "......................................................................................................................",
+      "..................j........u.....................w....u....................t..........................................",
+      "............w...........................j............................................w................................",
+      "...........................................j..........................................................................",
+      "......................................................................................................................",
+      ".P................................j..............a......e...j...................W.....A..........................G....",
+    ] },
+  item: { top: 5, legend: { "d": "dango", "m": "koban", "i": "onigiri" }, rows: [
+      "............mm........................................................................................................",
+      "......................................................................................................................",
+      "......................................................................................................................",
+      "..................................................................d.....................i..mm.........................",
+    ] },
+}, {"19,0":{"lengthTiles":3,"periodSec":2.4},"30,9":{"lengthTiles":3,"periodSec":2.4},"5,7":{"lengthTiles":2,"periodSec":2.4},"5,8":{"lengthTiles":2,"periodSec":2.4}});

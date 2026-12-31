@@ -830,9 +830,13 @@ export class Game {
    *  Pressing it while standing on a one-way platform / roof /
    *  falling or moving floor drops through instead (pressDown). */
   private downHeld = false;
-  /** Seconds left of drop-through: one-way solids don't catch the
-   *  player while this runs, so ▼ on a platform falls through it. */
+  /** Drop-through (▼ on a one-way platform): only the solids the
+   *  player was standing on stop catching them, and only until the
+   *  feet clear them (dropThroughT is just a safety cap). The old
+   *  blanket 0.28s timer also ignored every board below, so one ▼
+   *  press fell through a whole staircase of stacked boards. */
   private dropThroughT = 0;
+  private dropThroughSolids = new Set<Solid>();
 
   // player
   private p = {
@@ -985,6 +989,8 @@ export class Game {
     this.flames = [];
     this.chain = null;
     this.goalOpenT = 0;
+    this.dropThroughT = 0;
+    this.dropThroughSolids.clear();
     this.goalAnnounced = false;
     this.gateNoticeT = 0;
     this.dynPlatforms = (this.level.platforms ?? []).map((def) => ({
@@ -1111,6 +1117,7 @@ export class Game {
     this.attackHeld = false;
     this.downHeld = false;
     this.dropThroughT = 0;
+    this.dropThroughSolids.clear();
   }
   pressJump() { this.jumpBuffer = 0.12; this.jumpHeld = true; }
   releaseJump() { this.jumpHeld = false; }
@@ -1129,11 +1136,12 @@ export class Game {
     const p = this.p;
     if (p.dead || !p.grounded || this.phase !== "playing") return;
     const feet = p.y + p.h;
-    const onOneWay = this.solids().some((s) =>
+    const stoodOn = this.solids().filter((s) =>
       s.oneWay && p.x + p.w > s.x + 2 && p.x < s.x + s.w - 2 &&
       Math.abs(feet - s.y) <= 6);
-    if (!onOneWay) return;
-    this.dropThroughT = 0.28;
+    if (!stoodOn.length) return;
+    for (const s of stoodOn) this.dropThroughSolids.add(s);
+    this.dropThroughT = 0.6;
     p.grounded = false;
     p.coyote = 0;
     p.vy = Math.max(p.vy, 80);
@@ -1222,8 +1230,14 @@ export class Game {
 
   // --- physics helpers ----------------------------------------------------
   private solids(): Solid[] {
+    // A falling floor stays solid (and keeps carrying its rider, see
+    // updatePlatforms) until it is gone. Excluding it the moment it
+    // started falling was the pass-through / no-jump bug: the rider
+    // lost grounded + coyote within ~0.09s while still visually
+    // standing on the plank, then fell through it under their own
+    // (stronger) gravity.
     const dyn = this.dynPlatforms
-      .filter((d) => d.state === "idle" || d.state === "shaking")
+      .filter((d) => d.state !== "gone")
       .map((d) => d.solid);
     const gate: Solid[] = this.level.goalKind === "gate" && this.goalOpenT < 0.6
       ? [{
@@ -1284,7 +1298,7 @@ export class Game {
     dt: number, wasGrounded = false,
   ) {
     const travel = Math.max(Math.abs(e.vx), Math.abs(e.vy)) * dt;
-    const steps = Math.max(1, Math.min(4, Math.ceil(travel / 8)));
+    const steps = Math.max(1, Math.min(8, Math.ceil(travel / 8)));
     let grounded = false;
     for (let i = 0; i < steps; i++)
       grounded = this.collideStep(e, dt / steps, wasGrounded || grounded);
@@ -1407,16 +1421,32 @@ export class Game {
         }
         continue;
       }
-      if (!(e.x < s.x + s.w && e.x + e.w > s.x && e.y < s.y + s.h && e.y + e.h > s.y)) continue;
       if (s.oneWay) {
-        // ▼ drop-through: one-way solids don't catch the player
-        // while the timer runs (enemies are unaffected).
-        if (e === this.p && this.dropThroughT > 0) continue;
-        if (e.vy >= 0 && prevBottom <= s.y + 8 && s.y < landY) {
+        // ▼ drop-through: only the board(s) the player pressed ▼ on
+        // stop catching them (enemies are unaffected); boards below
+        // still land normally.
+        if (e === this.p && this.dropThroughSolids.has(s)) continue;
+        // Swept landing: feet crossed (or rested on) the top plane
+        // this substep, whatever the overlap after the move -- a
+        // fast fall can no longer tunnel past a thin board.
+        // Corner assist: airborne feet that entered the board's
+        // thickness from the side (diagonal fall onto the edge, or a
+        // jump apex a few px short of clearing the top) snap up onto
+        // it instead of sinking through the plank; the tolerance is
+        // the plank thickness, capped so editor roofs (48px) do not
+        // teleport the entity up a full tile. Grounded entities keep
+        // the tight 8px tolerance, so walking under a low board on
+        // the floor below never snaps up onto it (slope step-ups
+        // keep the assist: feet legitimately below the board top).
+        const tol = wasGrounded && e.slopeGrad === 0
+          ? 8 : Math.min(20, Math.max(10, s.h));
+        if (e.vy >= 0 && e.x < s.x + s.w && e.x + e.w > s.x &&
+            prevBottom <= s.y + tol && newBottom >= s.y && s.y < landY) {
           landY = s.y; landGrad = 0;
         }
         continue;
       }
+      if (!(e.x < s.x + s.w && e.x + e.w > s.x && e.y < s.y + s.h && e.y + e.h > s.y)) continue;
       if (e.vy >= 0 && prevBottom <= s.y + Math.max(10, e.vy * dt + 2)) {
         if (s.y < landY) { landY = s.y; landGrad = 0; }
       } else if (e.vy < 0 && prevTop >= s.y + s.h - Math.max(10, -e.vy * dt + 2)) {
@@ -1490,6 +1520,16 @@ export class Game {
     this.jumpBuffer = Math.max(0, this.jumpBuffer - dt);
     this.attackBuffer = Math.max(0, this.attackBuffer - dt);
     this.dropThroughT = Math.max(0, this.dropThroughT - dt);
+    if (this.dropThroughSolids.size) {
+      // A dropped-through board catches the player again once the
+      // feet have cleared it (below its underside, or back above
+      // its top after it fell away); the timer caps the rest.
+      const feet = p.y + p.h;
+      for (const s of this.dropThroughSolids)
+        if (feet > s.y + s.h + 8 || feet < s.y - 8)
+          this.dropThroughSolids.delete(s);
+      if (this.dropThroughT <= 0) this.dropThroughSolids.clear();
+    }
     p.gunCd = Math.max(0, p.gunCd - dt);
     p.bombCd = Math.max(0, p.bombCd - dt);
     this.noticeT = Math.max(0, this.noticeT - dt);
@@ -1676,7 +1716,9 @@ export class Game {
   private standingPlatform(e: { x: number; y: number; w: number; h: number }): DynPlatform | null {
     const bottom = e.y + e.h;
     for (const d of this.dynPlatforms) {
-      if (d.state !== "idle" && d.state !== "shaking") continue;
+      // Falling floors carry their rider down (jump stays available
+      // the whole way); only a gone floor carries nobody.
+      if (d.state === "gone") continue;
       if (e.x + e.w > d.x + 2 && e.x < d.x + d.def.w - 2 &&
           bottom >= d.y - 6 && bottom <= d.y + 2) return d;
     }
@@ -5136,7 +5178,10 @@ export class Game {
       if (crateState?.state === "broken") continue;
       if (canvasMode) {
         if (s.slope)
-          drawGroundCanvas(ctx, s, this.camX, VIEW_W, nowSec, this.exposedTopSegments(s));
+          // Karakuri slopes (dirt / stone) in the wood-floor palette,
+          // matching the mansion terrain around them.
+          drawGroundCanvas(ctx, s, this.camX, VIEW_W, nowSec,
+            this.exposedTopSegments(s), this.level.theme === "karakuri");
         else if ((s.kind === "ground" || s.kind === "stone") && this.level.theme === "tenshu" && s.y >= GROUND_Y - 4)
           drawTatamiCanvas(ctx, s.x, s.y, s.w, s.h);
         else if ((s.kind === "ground" || s.kind === "stone") && this.level.theme === "karakuri")
@@ -5159,8 +5204,10 @@ export class Game {
       }
       if (s.slope) {
         // No pixel-art slope tile: slopes use the canvas drawing in
-        // both modes (bare surface strip follows the surface line).
-        drawGroundCanvas(ctx, s, this.camX, VIEW_W, nowSec, this.exposedTopSegments(s));
+        // both modes (bare surface strip follows the surface line;
+        // karakuri slopes take the wood-floor palette).
+        drawGroundCanvas(ctx, s, this.camX, VIEW_W, nowSec,
+          this.exposedTopSegments(s), this.level.theme === "karakuri");
       } else if (s.kind === "roof") {
         // Pixel roof tiles, source-cropped to the slab's thin height so
         // the 瓦 rows keep their scale on the white backdrop wall.

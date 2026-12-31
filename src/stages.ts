@@ -3,6 +3,7 @@
 // engine in game.ts just plays whatever StageDef it is handed.
 import {
   STAGE1_LAYOUT, STAGE1_WIDTH_TILES, STAGE2_LAYOUT, STAGE2_WIDTH_TILES,
+  STAGE3_LAYOUT, STAGE3_WIDTH_TILES,
 } from "./stageLayouts";
 
 export const TILE = 48;
@@ -365,27 +366,23 @@ class Builder {
 
 // ---------------------------------------------------------------------------
 // Stage 1: 敵陣突破 （野戦） — the owner's admin-editor draft reflected
-// into the shipped game (2026-12-31). The layout lives in
+// into the shipped game (2026-12-31, re-reflected for the GitHub
+// export from the then-current draft). The layout lives in
 // stageLayouts.ts as an editor grid and goes through customToStage,
 // the same conversion the draft test play used, so the shipped stage
 // is exactly what was edited: width 106 tiles, 14 enemies, bridges
 // over the moats, slope hills, a falling floor over the last pit,
-// and the goal at tile 97. Records stay keyed by id "stage1",
-// so renaming the stage keeps clear records / unlocks intact.
-// The name and 種別 stay 敵陣突破 / 野戦， but the background is the
-// previous 城下 ("town") theme: the owner liked the new 野戦 ("field")
-// background yet asked to revert to the old one (2026-12-31), keeping
-// only its 陣幕 curtain as background decor in the layout (the tents,
-// nobori horizon and grassy plain are gone with the field theme).
-// The field background code and its editor option remain for later use.
+// crates / barrels and 陣幕 / のぼり旗 around the goal at tile 104.
+// Theme is "field" （野戦）: the background is mountains and clouds
+// only. Records stay keyed by id "stage1", so renaming the stage
+// keeps clear records / unlocks intact.
 // ---------------------------------------------------------------------------
 function stage1(): StageDef {
   const stage = customToStage({
-    name: "ステージ1 敵陣突破", theme: "town",
+    name: "ステージ1 敵陣突破", theme: "field",
     widthTiles: STAGE1_WIDTH_TILES, cells: STAGE1_LAYOUT,
   }, "stage1");
   stage.subtitle = "敵の陣地を突破して光るゴールへ進め";
-  stage.kindLabel = "野戦";
   // 野戦 goal: glowing ground instead of a gate (2026-12-31). The
   // castle keeps that used to stand behind the goal gate are not
   // drawn for glow goals, so no 櫓-like backdrop remains there.
@@ -413,102 +410,34 @@ function stage2(): StageDef {
 
 
 // ---------------------------------------------------------------------------
-// Stage 3: からくり屋敷 — trick mansion interior inserted between the
-// bamboo grove and the castle. Falling floors over a lower storey, moving
-// floors, kite-riding ninja dropping fire, and the boss 半蔵 at the end.
-// The goal is a gate that only opens once every enemy is defeated, so the
-// whole stage is backtrackable even though falling floors never respawn
-// during a run: every pit has a lower floor you can cross and jump out
-// of (the spike beds cost at most 1 HP via the bounce-out), and moving
-// floors keep running both ways.
+// Stage 3: からくり屋敷 — trick mansion interior between the bamboo
+// grove and the castle, reflected from the owner's admin-editor
+// draft for the GitHub export (2026-12-31; the Space plays the same
+// draft through auto-reflection). The layout lives in
+// stageLayouts.ts as an editor grid and goes through customToStage:
+// width 118 tiles, 16 enemies + the boss 半蔵， falling / moving
+// floors, kite-riding ninja dropping fire, pop-up spikes with their
+// saved length / period settings, goal gate at tile 113. The stage
+// identity stays with the preset, exactly as a saved draft plays:
+// the subtitle, the all-enemies-defeated gate condition, the dimmed
+// background and the boss (spawn / arena) come from the preset, not
+// the grid. Falling floors never respawn during a run, so every pit
+// keeps a lower-storey route back up in the edited layout.
 // ---------------------------------------------------------------------------
 function stageKarakuri(): StageDef {
-  const b = new Builder();
-  const widthTiles = 118;
-  const LOWER = 520; // lower-storey floor top under the pits
-  const floor = (t0: number, t1: number, top = GROUND_Y) =>
-    b.ground(t0, t1, top, "stone", false);
-  // Main floor with pit gaps (20-30, 38-48, 72-80) over the lower
-  // storey. Spikes line the pit bottoms under the falling / moving
-  // floors, so dropping in costs 1 HP — but a safe strip of bare floor
-  // is left at each pit edge: land or knock back there, then jump the
-  // 76px back up to the main floor. With the falling floors gone for
-  // good, crossing a pit means dropping to the lower storey and
-  // jumping the spike bed (B: 8 tiles, land-and-bounce for 1 HP;
-  // D: 5 tiles, clearable in one jump), so a fall is never a soft-lock.
-  floor(0, 20); floor(30, 38); floor(48, 72); floor(80, widthTiles);
-  floor(20, 30, LOWER); floor(38, 48, LOWER); floor(72, 80, LOWER);
-  b.spikes(21, 8, LOWER); // under falling floors B (safe: 20-21, 29-30)
-  b.spikes(39, 8, LOWER); // under moving floor C (safe: 38-39, 47-48)
-  b.spikes(73, 5, LOWER); // under falling floors D (safe: 72-73, 78-80)
-  // A: entrance hall
-  b.crate(6.2, GROUND_Y, 1).crate(7.3, GROUND_Y, 2).barrel(9.6);
-  b.platform(11, GROUND_Y - 142, 4.2);
-  b.deco("chest", 14.2, GROUND_Y - 142, 46);
-  // B: falling-floor corridor over the first pit + kite ninja overhead
-  b.falling(20.5, GROUND_Y, 2.7).falling(23.7, GROUND_Y, 2.7).falling(26.9, GROUND_Y, 2.7);
-  // C: moving floor across the great hall pit, then a vertical lift to a
-  // high walkway (gunner + chest)
-  b.movingH(38.4, GROUND_Y - 4, 3, 6.4, 92);
-  b.movingV(50.2, GROUND_Y - 6, 2.6, 3.9, 78);
-  b.platform(53.2, GROUND_Y - 194, 4.6);
-  b.deco("chest", 56.8, GROUND_Y - 194, 46);
-  b.crate(58.6, GROUND_Y, 1).barrel(62.4);
-  // D: gear room — falling floors, then a static step, kite ninja overhead
-  b.falling(72.5, GROUND_Y, 2.7).falling(75.7, GROUND_Y, 2.7);
-  b.platform(78.8, GROUND_Y - 58, 1.6);
-  // E: corridor to the boss arena
-  b.crate(82.2, GROUND_Y, 1).crate(83.3, GROUND_Y, 2);
-  b.platform(84.6, GROUND_Y - 148, 4);
-  b.barrel(89.4);
-  // F: Hanzo arena — two one-way platforms for dodging fire / chain sickle
-  b.platform(95.6, GROUND_Y - 148, 3.6).platform(103.6, GROUND_Y - 148, 3.6);
-  // Decor: gears, andon lamps, scrolls, armor, fusuma behind the goal gate.
-  // All background (no collision), so backtracking is never blocked.
-  b.deco("gear", 4.6, GROUND_Y - 120, 150).deco("andon", 2.4, GROUND_Y, 66)
-    .deco("kakejiku", 10.4, GROUND_Y - 64, 150).deco("yoroi", 18.6, GROUND_Y, 124)
-    .deco("gear", 33.4, GROUND_Y - 130, 170).deco("andon", 31.2, GROUND_Y, 66)
-    .deco("shokudai", 36.4, GROUND_Y, 96)
-    .deco("gear", 44.6, GROUND_Y - 110, 140).deco("andon", 49.2, GROUND_Y, 66)
-    .deco("kakejiku", 60.8, GROUND_Y - 64, 150).deco("gear", 66.4, GROUND_Y - 130, 170)
-    .deco("andon", 69.8, GROUND_Y, 66).deco("yoroi", 81.4, GROUND_Y, 124)
-    .deco("gear", 87.6, GROUND_Y - 120, 150).deco("andon", 90.6, GROUND_Y, 66)
-    .deco("gear", 98.4, GROUND_Y - 140, 180).deco("andon", 93.2, GROUND_Y, 66)
-    .deco("kakejiku", 101.4, GROUND_Y - 64, 150)
-    .deco("gear", 108.6, GROUND_Y - 130, 170).deco("andon", 110.8, GROUND_Y, 66)
-    .deco("fusuma", 115.6, GROUND_Y, 188);
-  b.item("dango", 66.2).item("onigiri", 88.6);
-  b.item("koban", 12.2, GROUND_Y - 142).item("koban", 13.2, GROUND_Y - 142)
-    .item("koban", 91.4).item("koban", 92.4);
-  b.trapCrate(63.8, GROUND_Y).trapCrate(70.4, GROUND_Y);
-  b.dropSpike(35.5, 156).dropSpike(68.5, 156);
-  b.popSpike(59.7, 8.25, "up", 0.7).popSpike(90.8, 8.25, "left", 1.6)
-    .popSpike(55, 3, "down", 0.1);
-  // Enemies (13 + boss). Kite ninja body top ~196px: reachable with a jump
-  // slash from the floor/platforms below, and easily with gun / bomb.
-  b.enemy("ashigaru", 13).enemy("bow", 12.2, GROUND_Y - 142)
-    .enemy("spear", 17.6)
-    .enemy("kite", 24.6, 196).enemy("ninja", 34.6)
-    .enemy("ashigaru", 49.6)
-    .enemy("gun", 54.6, GROUND_Y - 194).enemy("spear", 56.4)
-    .enemy("ninja", 60.6)
-    .enemy("kite", 75.2, 196).enemy("bowElite", 80.8)
-    .enemy("katanaElite", 86.4).enemy("bow", 85.8, GROUND_Y - 148);
-  return {
-    id: "stage3", name: "ステージ3 からくり屋敷",
-    subtitle: "落ちる床・動く床・凧忍者の炎を越え、半蔵を倒して門を開け",
-    theme: "karakuri", dimBackground: true, widthTiles, worldW: widthTiles * TILE,
-    solids: b.solids, backdropWalls: b.backdropWalls, decor: b.decor,
-    hazards: b.hazards, spawns: b.spawns, items: b.items, platforms: b.platforms,
-    dropSpikes: b.dropSpikes, popSpikes: b.popSpikes,
-    goalX: 113.4 * TILE, goalY: GROUND_Y, goalKind: "gate",
-    startX: 120, startBottom: GROUND_Y,
-    boss: {
-      x: 105 * TILE, top: GROUND_Y, name: "半蔵", kind: "hanzo",
-      intro: "からくり屋敷 奥の間",
-      arenaLeft: 91 * TILE, arenaRight: 112 * TILE,
-    },
+  const stage = customToStage({
+    name: "ステージ3 からくり屋敷", theme: "karakuri",
+    widthTiles: STAGE3_WIDTH_TILES, cells: STAGE3_LAYOUT,
+  }, "stage3");
+  stage.subtitle = "落ちる床・動く床・凧忍者の炎を越え、半蔵を倒して門を開け";
+  stage.goalKind = "gate";
+  stage.dimBackground = true;
+  stage.boss = {
+    x: 105 * TILE, top: GROUND_Y, name: "半蔵", kind: "hanzo",
+    intro: "からくり屋敷 奥の間",
+    arenaLeft: 91 * TILE, arenaRight: 112 * TILE,
   };
+  return stage;
 }
 
 // ---------------------------------------------------------------------------
